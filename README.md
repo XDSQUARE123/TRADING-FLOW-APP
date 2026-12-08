@@ -18,3 +18,4 @@ View your app in AI Studio: https://ai.studio/apps/7e020be3-2bd7-4df8-8782-88024
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
    `npm run dev`
+# TRADING-FLOW-APP
