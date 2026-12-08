@@ -1,0 +1,24 @@
+name = "depthflow-scanner"
+compatibility_date = "2025-02-04"
+pages_build_output_dir = "dist"
+
+# Cloudflare D1 Database Binding
+# 1. Create database: npx wrangler d1 create depthflow-db
+# 2. Replace database_id below with the UUID printed by Wrangler
+# 3. Apply schema locally: npx wrangler d1 execute depthflow-db --local --file=./migrations/0001_init.sql
+# 4. Apply schema to production: npx wrangler d1 execute depthflow-db --remote --file=./migrations/0001_init.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "depthflow-db"
+database_id = "0dc84e23-6eb6-412f-b66f-b3a38723742f"
+
+[vars]
+# Optional non-restricted HTTPS relay for Binance REST calls if Worker egress hits HTTP 451 geo-restrictions.
+# Example: "https://your-relay.example.com" (leave empty for direct Binance endpoints)
+BINANCE_PROXY_URL = ""
+
+# REQUIRED PRODUCTION SECRETS (set via `wrangler pages secret put`, NEVER commit plaintext secrets):
+# - JWT_SECRET: High-entropy 32+ byte secret for HMAC-SHA256 HttpOnly session cookies
+#   `npx wrangler pages secret put JWT_SECRET --project-name=depthflow-scanner`
+# - ENCRYPTION_MASTER_KEY: High-entropy 32+ byte master key for AES-256-GCM API key encryption at rest
+#   `npx wrangler pages secret put ENCRYPTION_MASTER_KEY --project-name=depthflow-scanner`

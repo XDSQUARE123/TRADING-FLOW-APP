@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" class="dark" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>DepthFlow — Binance Market &amp; Order Book Scanner</title>
+    <meta
+      name="description"
+      content="Real-time Binance Spot and USD-M Futures market microstructure scanner, Pro Chart, Paper Lab, Money Plans, Multi-Window Strategy Arena, and Zero-Trust Manual Execution."
+    />
+    <meta property="og:title" content="DepthFlow — Binance Market &amp; Order Book Scanner" />
+    <meta
+      property="og:description"
+      content="Real-time Binance Spot and USD-M Futures market microstructure scanner featuring momentum spike radar, deep order book depth ladder, whale wall persistence tracking, and Strategy Arena."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta id="meta-theme-color" name="theme-color" content="#0B0C0E" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="DepthFlow" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('depthflow-theme');
+          var theme = saved === 'light' ? 'light' : 'dark';
+          var root = document.documentElement;
+          root.classList.remove('dark', 'light');
+          root.classList.add(theme);
+          root.setAttribute('data-theme', theme);
+          var meta = document.getElementById('meta-theme-color');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#F5F7FB' : '#0B0C0E');
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="antialiased selection:bg-[#4B7BFF]/25">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

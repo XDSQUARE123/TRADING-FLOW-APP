@@ -1,0 +1,183 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root,
+html.light {
+  --df-canvas: #f5f7fb;
+  --df-sidebar: #ffffff;
+  --df-panel: #ffffff;
+  --df-subpanel: #f8fafc;
+  --df-input: #f1f5f9;
+  --df-border: #e2e8f0;
+  --df-border-strong: #cbd5e1;
+  --df-text: #0f172a;
+  --df-text-secondary: #334155;
+  --df-muted: #475569;
+  --df-subtle: #64748b;
+  color-scheme: light;
+}
+
+html.dark {
+  --df-canvas: #0b0c0e;
+  --df-sidebar: #0e1015;
+  --df-panel: #14161e;
+  --df-subpanel: #101219;
+  --df-input: #15171e;
+  --df-border: rgba(255, 255, 255, 0.07);
+  --df-border-strong: rgba(255, 255, 255, 0.14);
+  --df-text: #f5f6fa;
+  --df-text-secondary: #d6dae6;
+  --df-muted: #8b90a2;
+  --df-subtle: #6f7486;
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--df-canvas);
+    color: var(--df-text);
+    font-family: var(--font-sans);
+    overflow-x: hidden;
+    transition: background-color 160ms ease, color 160ms ease;
+  }
+
+  select option {
+    background-color: var(--df-panel);
+    color: var(--df-text);
+  }
+
+  /* Adaptive sleek scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(100, 116, 139, 0.28);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 116, 139, 0.45);
+  }
+  html.dark ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.12);
+  }
+  html.dark ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.22);
+  }
+}
+
+/* Institutional surface card: pure elevated white in Light Mode, specular dark glass in Dark Mode */
+.glass-surface {
+  background: #ffffff;
+  border-color: #e2e8f0;
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 8px 24px -10px rgba(15, 23, 42, 0.08);
+}
+
+html.dark .glass-surface {
+  background: linear-gradient(180deg, rgba(28, 30, 38, 0.92) 0%, rgba(20, 22, 28, 0.96) 100%);
+  border-color: rgba(255, 255, 255, 0.07);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 12px 32px -12px rgba(0, 0, 0, 0.65);
+}
+
+.hero-card-coral {
+  background: linear-gradient(135deg, #ffa06a 0%, #ff724c 48%, #f05136 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 16px 36px -14px rgba(240, 81, 54, 0.45);
+}
+
+.hero-card-violet {
+  background: linear-gradient(135deg, #e063ff 0%, #b94ce8 52%, #8c34d6 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 16px 36px -14px rgba(154, 58, 224, 0.45);
+}
+
+.hero-card-cobalt {
+  background: linear-gradient(135deg, #6b9bff 0%, #4d78f8 52%, #3959dc 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 16px 36px -14px rgba(67, 104, 236, 0.45);
+}
+
+/* Safe area padding for iOS & Android standalone PWA mode */
+.pt-safe {
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pl-safe {
+  padding-left: env(safe-area-inset-left);
+}
+
+.pr-safe {
+  padding-right: env(safe-area-inset-right);
+}
+
+@keyframes slideUpSheet {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes fadeInFast {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes signalEnter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-sheet-up {
+  animation: slideUpSheet 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-fade-in {
+  animation: fadeInFast 180ms ease-out forwards;
+}
+
+.animate-signal-enter {
+  animation: signalEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

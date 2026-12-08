@@ -1,0 +1,6 @@
+{
+  "name": "DepthFlow — Binance Market & Order Book Scanner",
+  "description": "Real-time Binance Spot and USD-M Futures market microstructure scanner featuring momentum spike radar, deep order book depth ladder, whale wall persistence tracking, and live aggressor CVD tape.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
