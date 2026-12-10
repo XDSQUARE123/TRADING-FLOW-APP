@@ -11,10 +11,12 @@ import {
   FlaskConical,
   History,
   Layers,
+  ListChecks,
   Power,
   RefreshCw,
   RotateCcw,
   Send,
+  Sparkles,
   Terminal,
   Wallet,
 } from 'lucide-react';
@@ -25,7 +27,7 @@ import type {
 } from '../types/market';
 import type { StrategyConfig, StrategyWindowInstance } from '../types/strategy';
 import { isActiveTradeStatus, isTerminalTradeStatus } from '../utils/paperTradingEngine';
-import { formatPrice, formatSignedPct, formatTimeClock } from '../utils/format';
+import { formatPrice, formatSignedPct, formatTimeClock, stripUsdt } from '../utils/format';
 import { CoinIcon } from './CoinIcon';
 import { TriggerAuditCollapsible } from './TriggerAuditCollapsible';
 
@@ -46,6 +48,7 @@ interface StrategyWindowCardProps {
   onExportStrategy: (strategy: StrategyConfig) => void;
   onViewSignalOnChart: (signal: FullTradeSignal) => void;
   onExecuteSignalLive?: (signal: FullTradeSignal) => void;
+  onAiOptimize?: (strategyId: string) => void;
 }
 
 function MiniEquitySparkline({
@@ -121,10 +124,11 @@ export function StrategyWindowCard({
   onExportStrategy,
   onViewSignalOnChart,
   onExecuteSignalLive,
+  onAiOptimize,
 }: StrategyWindowCardProps) {
-  const [detailTab, setDetailTab] = useState<'positions' | 'history' | 'console' | 'backtest'>(
-    'positions'
-  );
+  const [detailTab, setDetailTab] = useState<
+    'positions' | 'history' | 'console' | 'rules' | 'backtest'
+  >('positions');
 
   const {
     strategy,
@@ -134,6 +138,7 @@ export function StrategyWindowCard({
     emittedSignals,
     equityHistory,
     logs,
+    liveRuleMatrix,
     lastBacktest,
     backtestRunning,
     scanCount,
@@ -153,6 +158,22 @@ export function StrategyWindowCard({
     () => trades.filter((t) => isTerminalTradeStatus(t.status)),
     [trades]
   );
+
+  const ruleMatrixRows = useMemo(() => {
+    const entries = Object.values(liveRuleMatrix ?? {});
+    return entries.sort((a, b) => {
+      const aScore = (a.status === 'TRIGGERED' ? 10 : 0) + Math.max(
+        a.longTotal > 0 ? a.longMet / a.longTotal : 0,
+        !isSpot && a.shortTotal > 0 ? a.shortMet / a.shortTotal : 0
+      );
+      const bScore = (b.status === 'TRIGGERED' ? 10 : 0) + Math.max(
+        b.longTotal > 0 ? b.longMet / b.longTotal : 0,
+        !isSpot && b.shortTotal > 0 ? b.shortMet / b.shortTotal : 0
+      );
+      if (bScore !== aScore) return bScore - aScore;
+      return a.symbol.localeCompare(b.symbol);
+    });
+  }, [liveRuleMatrix, isSpot]);
 
   const primarySymbol = strategy.symbols[0] || 'BTCUSDT';
 
@@ -424,6 +445,18 @@ export function StrategyWindowCard({
                 </button>
               )}
 
+              {onAiOptimize && (
+                <button
+                  type="button"
+                  onClick={() => onAiOptimize(strategy.id)}
+                  data-testid="strategy-ai-optimize-btn"
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/12 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-[#A5C0FF] hover:bg-blue-500/20"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>AI Optimize</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => onEditStrategy(strategy)}
@@ -480,11 +513,19 @@ export function StrategyWindowCard({
                   id: 'console',
                   label: `Live Logic Console (${logs.length})`,
                   icon: Terminal,
+                  testId: 'live-logic-console-tab',
+                },
+                {
+                  id: 'rules',
+                  label: `Live Rule Monitor (${ruleMatrixRows.length})`,
+                  icon: ListChecks,
+                  testId: 'live-rule-monitor-tab',
                 },
                 {
                   id: 'backtest',
                   label: '200-Candle Backtest Preview',
                   icon: Activity,
+                  testId: 'backtest-preview-tab',
                 },
               ] as const
             ).map((t) => {
@@ -493,6 +534,7 @@ export function StrategyWindowCard({
                 <button
                   key={t.id}
                   type="button"
+                  data-testid={'testId' in t ? t.testId : undefined}
                   onClick={() => setDetailTab(t.id)}
                   className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
                     detailTab === t.id
@@ -752,6 +794,204 @@ export function StrategyWindowCard({
               </div>
             )}
 
+            {detailTab === 'rules' && (
+              <div data-testid="live-rule-monitor-panel" className="space-y-2.5">
+                {ruleMatrixRows.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 dark:border-white/[0.08] bg-white dark:bg-[#13161F] p-5 text-center space-y-2">
+                    <p className="text-xs font-semibold text-slate-700 dark:text-[#C8CDDC]">
+                      No closed-candle rule evaluations recorded yet.
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-[#7D8294]">
+                      Run a scan to inspect live per-symbol indicator values and [PASS] / [FAIL] condition checks.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => onScanNow(instance.windowId)}
+                      className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#4B7BFF] px-3 py-1 text-xs font-bold text-white hover:bg-[#3B6BEF]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Scan Universe Now</span>
+                    </button>
+                  </div>
+                ) : (
+                  ruleMatrixRows.map((row) => {
+                    const statusBadge =
+                      row.status === 'TRIGGERED'
+                        ? {
+                            label: 'TRIGGERED',
+                            cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+                          }
+                        : row.status === 'WAITING_NEXT_CLOSE' ||
+                            row.status === 'ALREADY_EVALUATED_BAR'
+                          ? {
+                              label: 'WAITING CLOSE',
+                              cls: 'border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-[#A5C0FF]',
+                            }
+                          : row.status === 'COOLDOWN'
+                            ? {
+                                label: 'COOLDOWN',
+                                cls: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+                              }
+                            : row.status === 'SKIPPED_WARMUP'
+                              ? {
+                                  label: 'WARM-UP',
+                                  cls: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+                                }
+                              : {
+                                  label: 'NO MATCH',
+                                  cls: 'border-slate-300 dark:border-white/[0.1] bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-[#9CA2B4]',
+                                };
+
+                    return (
+                      <div
+                        key={row.symbol}
+                        data-testid={`rule-matrix-row-${row.symbol}`}
+                        className="rounded-xl border border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#13161F] p-3 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <CoinIcon symbol={row.symbol} size={20} />
+                            <span className="font-mono text-xs font-bold text-slate-900 dark:text-white">
+                              {stripUsdt(row.symbol)}/USDT
+                            </span>
+                            {row.referencePrice > 0 && (
+                              <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-[#848899] tabular-nums">
+                                ${formatPrice(row.referencePrice)}
+                              </span>
+                            )}
+                            <span
+                              className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold ${statusBadge.cls}`}
+                            >
+                              {statusBadge.label}
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-500 dark:text-[#7D8294] tabular-nums">
+                              {row.timeframe} closed:{' '}
+                              {row.candleCloseTimeMs ? formatTimeClock(row.candleCloseTimeMs) : '--'}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
+                            {row.longTotal > 0 && (
+                              <span
+                                className={`rounded-md border px-2 py-0.5 font-bold ${
+                                  row.longPassed
+                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-white/[0.04] text-slate-700 dark:text-[#C8CDDC]'
+                                }`}
+                              >
+                                {row.longMet} / {row.longTotal} Long Rules Met
+                              </span>
+                            )}
+                            {!isSpot && row.shortTotal > 0 && (
+                              <span
+                                className={`rounded-md border px-2 py-0.5 font-bold ${
+                                  row.shortPassed
+                                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                    : 'border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-white/[0.04] text-slate-700 dark:text-[#C8CDDC]'
+                                }`}
+                              >
+                                {row.shortMet} / {row.shortTotal} Short Rules Met
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div
+                          className={`grid gap-2 ${
+                            !isSpot && row.longTotal > 0 && row.shortTotal > 0
+                              ? 'grid-cols-1 md:grid-cols-2'
+                              : 'grid-cols-1'
+                          }`}
+                        >
+                          {row.longRules.length > 0 && (
+                            <div className="rounded-lg border border-slate-200/80 dark:border-white/[0.05] bg-slate-50 dark:bg-[#0E1017] p-2 space-y-1">
+                              <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                                <span>Long Entry ({row.longLogic})</span>
+                                <span className="font-mono tabular-nums">
+                                  {row.longMet}/{row.longTotal}
+                                </span>
+                              </div>
+                              {row.longRules.map((rule) => {
+                                const isSkipped = rule.summary.includes('[SKIPPED]');
+                                const tag = isSkipped ? 'SKIPPED' : rule.passed ? 'PASS' : 'FAIL';
+                                return (
+                                  <div
+                                    key={rule.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums"
+                                  >
+                                    <span className="text-slate-700 dark:text-[#C8CDDC] truncate">
+                                      {rule.metric}
+                                    </span>
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span className="text-slate-500 dark:text-[#848899]">
+                                        {rule.actualDisplay.split(': ').slice(1).join(': ')} {rule.thresholdDisplay}
+                                      </span>
+                                      <span
+                                        className={`rounded px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                                          isSkipped
+                                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                            : rule.passed
+                                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                              : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                        }`}
+                                      >
+                                        [{tag}]
+                                      </span>
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {!isSpot && row.shortRules.length > 0 && (
+                            <div className="rounded-lg border border-slate-200/80 dark:border-white/[0.05] bg-slate-50 dark:bg-[#0E1017] p-2 space-y-1">
+                              <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400">
+                                <span>Short Entry ({row.shortLogic})</span>
+                                <span className="font-mono tabular-nums">
+                                  {row.shortMet}/{row.shortTotal}
+                                </span>
+                              </div>
+                              {row.shortRules.map((rule) => {
+                                const isSkipped = rule.summary.includes('[SKIPPED]');
+                                const tag = isSkipped ? 'SKIPPED' : rule.passed ? 'PASS' : 'FAIL';
+                                return (
+                                  <div
+                                    key={rule.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums"
+                                  >
+                                    <span className="text-slate-700 dark:text-[#C8CDDC] truncate">
+                                      {rule.metric}
+                                    </span>
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span className="text-slate-500 dark:text-[#848899]">
+                                        {rule.actualDisplay.split(': ').slice(1).join(': ')} {rule.thresholdDisplay}
+                                      </span>
+                                      <span
+                                        className={`rounded px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                                          isSkipped
+                                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                            : rule.passed
+                                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                              : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                        }`}
+                                      >
+                                        [{tag}]
+                                      </span>
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
             {detailTab === 'backtest' && (
               <div className="rounded-xl border border-slate-200 dark:border-white/[0.06] bg-white dark:bg-[#13161F] p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -763,19 +1003,31 @@ export function StrategyWindowCard({
                       Tests your entry logic + attached {effectivePlan?.code ?? 'Money Plan'} TP/SL automation over the last 200 Binance klines.
                     </p>
                   </div>
-                  {onRunBacktest && (
-                    <button
-                      type="button"
-                      disabled={backtestRunning}
-                      onClick={() => onRunBacktest(instance.windowId)}
-                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-[#4B7BFF] px-3.5 py-1 text-xs font-bold text-white hover:bg-[#3B6BEF] disabled:opacity-50"
-                    >
-                      <FlaskConical className="h-3.5 w-3.5" />
-                      <span>
-                        {backtestRunning ? 'Simulating 200 Bars...' : 'Run 200-Candle Backtest'}
-                      </span>
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onAiOptimize && (
+                      <button
+                        type="button"
+                        onClick={() => onAiOptimize(strategy.id)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-blue-500/40 bg-blue-500/12 px-3 py-1 text-xs font-bold text-blue-700 dark:text-[#A5C0FF] hover:bg-blue-500/20"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>AI Optimize</span>
+                      </button>
+                    )}
+                    {onRunBacktest && (
+                      <button
+                        type="button"
+                        disabled={backtestRunning}
+                        onClick={() => onRunBacktest(instance.windowId)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-[#4B7BFF] px-3.5 py-1 text-xs font-bold text-white hover:bg-[#3B6BEF] disabled:opacity-50"
+                      >
+                        <FlaskConical className="h-3.5 w-3.5" />
+                        <span>
+                          {backtestRunning ? 'Simulating 200 Bars...' : 'Run 200-Candle Backtest'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {lastBacktest ? (

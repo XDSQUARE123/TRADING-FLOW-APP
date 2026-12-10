@@ -292,6 +292,88 @@ export interface TradeTriggerRuleCheck {
   summary: string;
 }
 
+export type MarketRegimeType =
+  | 'TRENDING_UP'
+  | 'TRENDING_DOWN'
+  | 'RANGING_CHOP'
+  | 'VOLATILITY_SQUEEZE';
+
+export interface MarketRegimeInfo {
+  regime: MarketRegimeType;
+  adx14: number;
+  plusDi: number;
+  minusDi: number;
+  bbBandwidthPct: number;
+  avgBandwidthPct: number;
+  label: string;
+  detail: string;
+}
+
+export interface BtcMacroBias {
+  bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  price: number;
+  ema50: number;
+  vwap: number;
+  momentum15mPct: number;
+  isDumping: boolean;
+  isPumping: boolean;
+  label: string;
+  detail: string;
+  updatedAt: number;
+}
+
+export type BtcAlignmentStatus = 'TAILWIND' | 'HEADWIND' | 'NEUTRAL' | 'BTC_SELF';
+
+export interface BtcAlignmentInfo {
+  status: BtcAlignmentStatus;
+  btcBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  badgeLabel: string;
+  scoreDelta: number;
+  blocked: boolean;
+  detail: string;
+}
+
+export type DerivativesBiasType =
+  | 'STRONG_TREND'
+  | 'SHORT_SQUEEZE_WEAK'
+  | 'CROWDED_LONGS'
+  | 'CROWDED_SHORTS'
+  | 'NEUTRAL';
+
+export interface FuturesDerivativesSnapshot {
+  symbol: string;
+  markPrice: number;
+  indexPrice: number;
+  fundingRatePct: number;
+  nextFundingTime: number;
+  openInterestUsd: number;
+  openInterestContracts: number;
+  oiDelta15mPct: number;
+  oiDelta1hPct: number;
+  priceDelta1hPct: number;
+  classification: DerivativesBiasType;
+  label: string;
+  detail: string;
+  fetchedAt: number;
+  isFallback: boolean;
+}
+
+export interface ConfluenceFactor {
+  id: string;
+  label: string;
+  value: string;
+  scoreDelta: number;
+  status: 'PASS' | 'WARN' | 'BLOCK' | 'NEUTRAL';
+  detail: string;
+}
+
+export interface StrategyBlueprint {
+  styleName: string;
+  timeframe: string;
+  summary: string;
+  rules: string[];
+}
+
 export interface TradeTriggerSnapshot {
   source: 'STRATEGY_ARENA' | 'SIGNALS_TA';
   strategyName?: string;
@@ -303,6 +385,9 @@ export interface TradeTriggerSnapshot {
   bestAsk?: number;
   indicators: {
     rsi14?: number | null;
+    stochRsiK?: number | null;
+    stochRsiD?: number | null;
+    adx14?: number | null;
     atr14?: number | null;
     ema9?: number | null;
     ema21?: number | null;
@@ -357,6 +442,17 @@ export interface FullTradeSignal {
   strategyId?: string;
   strategyName?: string;
   triggerSnapshot?: TradeTriggerSnapshot;
+  /** Institutional A+ Accuracy Engine metadata */
+  regime?: MarketRegimeInfo;
+  btcAlignment?: BtcAlignmentInfo;
+  derivatives?: FuturesDerivativesSnapshot | null;
+  volumeRatio?: number;
+  htfAligned?: boolean;
+  aPlusStatus?: 'PASSED' | 'BLOCKED';
+  aPlusBlockReasons?: string[];
+  isWaitCard?: boolean;
+  confluenceBreakdown?: ConfluenceFactor[];
+  strategyBlueprint?: StrategyBlueprint;
 }
 
 export interface ScaledOrderRung {
@@ -499,6 +595,26 @@ export interface PaperTrade {
   closedAt: number | null;
   lastCheckedAt: number;
   triggerSnapshot?: TradeTriggerSnapshot;
+  /** Self-Learning Paper Lab live excursion, context & lane metadata */
+  lane?: 'normal' | 'inverse' | 'improved';
+  linkedNormalTradeId?: string;
+  mfePrice?: number;
+  maePrice?: number;
+  mfePct?: number;
+  mfeR?: number;
+  maePct?: number;
+  maeR?: number;
+  earlyBreakevenAtR?: number;
+  earlyBreakevenTriggered?: boolean;
+  entryContext?: import('./learningLab').TradeEntryContext;
+  postMortem?: import('./learningLab').TradePostMortem;
+  aiAutopsy?: {
+    rootCauseTitle: string;
+    plainExplanation: string;
+    actionableLesson: string;
+    category: string;
+    confidence: number;
+  };
 }
 
 export interface SpotHolding {

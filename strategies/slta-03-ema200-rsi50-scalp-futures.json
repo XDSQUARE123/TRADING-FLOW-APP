@@ -1,0 +1,56 @@
+{
+  "schemaVersion": "1.0",
+  "id": "slta-03-ema200-rsi50-scalp-futures",
+  "name": "SLTA-03 EMA200 + RSI 50 Flip Scalp (5m)",
+  "description": "SL Trading Academy 5m Futures scalp combining 200 EMA macro trend bias, EMA 9/21 alignment, and RSI(14) 50-line trend-flip crossover.",
+  "author": "SL Trading Academy",
+  "tags": ["FUTURES", "SCALP", "SLTA", "5M"],
+  "marketMode": "futures",
+  "universeMode": "CUSTOM_LIST",
+  "symbols": ["SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "ADAUSDT", "SUIUSDT"],
+  "topVolumeLimit": 6,
+  "timeframe": "5m",
+  "htfTimeframe": "15m",
+  "directionMode": "BOTH",
+  "longEntry": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sl3-l-e200", "metric": "EMA_50_VS_200_PCT", "comparator": ">", "value": 0, "enabled": true },
+      { "id": "sl3-l-e921", "metric": "EMA_9_VS_21_PCT", "comparator": ">", "value": 0, "enabled": true },
+      { "id": "sl3-l-rsi", "metric": "RSI_14", "comparator": "CROSSES_ABOVE", "value": 50, "enabled": true }
+    ]
+  },
+  "shortEntry": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sl3-s-e200", "metric": "EMA_50_VS_200_PCT", "comparator": "<", "value": 0, "enabled": true },
+      { "id": "sl3-s-e921", "metric": "EMA_9_VS_21_PCT", "comparator": "<", "value": 0, "enabled": true },
+      { "id": "sl3-s-rsi", "metric": "RSI_14", "comparator": "CROSSES_BELOW", "value": 50, "enabled": true }
+    ]
+  },
+  "execution": {
+    "style": "SCALP",
+    "orderType": "MARKET",
+    "entryPullbackPct": 0,
+    "stopLossMode": "ATR_MULT",
+    "stopLossValue": 1.3,
+    "tp1RR": 1.5,
+    "tp2RR": 2.2,
+    "tp3RR": 3.2,
+    "tpSplits": [40, 35, 25],
+    "autoBreakevenOnTp1": true,
+    "trailingStopCallbackPct": 0.4
+  },
+  "risk": {
+    "startingCapitalUsd": 100,
+    "riskPerTradePct": 1.5,
+    "leverage": 5,
+    "marginMode": "ISOLATED",
+    "maxConcurrentTrades": 2,
+    "cooldownSec": 300,
+    "autoPaperTrade": true
+  },
+  "attachedMoneyPlanId": null,
+  "createdAt": 1765311600000,
+  "updatedAt": 1765311600000
+}

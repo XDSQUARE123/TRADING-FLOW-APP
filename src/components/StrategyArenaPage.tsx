@@ -51,6 +51,7 @@ interface StrategyArenaPageProps {
   onRunWindowBacktest?: (windowId: string) => void;
   onViewSignalOnChart: (signal: FullTradeSignal) => void;
   onExecuteSignalLive?: (signal: FullTradeSignal) => void;
+  onAiOptimizeStrategy?: (strategyId: string) => void;
   isAuthenticated?: boolean;
   onSyncStrategiesCloud?: () => Promise<void>;
 }
@@ -74,6 +75,7 @@ export function StrategyArenaPage({
   onRunWindowBacktest,
   onViewSignalOnChart,
   onExecuteSignalLive,
+  onAiOptimizeStrategy,
   isAuthenticated = false,
   onSyncStrategiesCloud,
 }: StrategyArenaPageProps) {
@@ -708,6 +710,7 @@ export function StrategyArenaPage({
                     }}
                     onViewSignalOnChart={onViewSignalOnChart}
                     onExecuteSignalLive={onExecuteSignalLive}
+                    onAiOptimize={onAiOptimizeStrategy}
                   />
                 ))}
               </div>

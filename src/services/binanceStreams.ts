@@ -11,8 +11,12 @@ import type {
   ScannerFilters,
 } from '../types/market';
 import {
+  ROLLING_1M_TARGET_MS,
+  ROLLING_BUFFER_RETENTION_MS,
+  ROLLING_MIN_ANCHOR_AGE_MS,
   analyzeOrderBook,
   appendAggTrades,
+  compute24hChangePct,
   computeBidPressure,
   createEmptyFlow,
   evaluateOpportunitySignals,
@@ -25,7 +29,8 @@ import { stripUsdt } from '../utils/format';
 interface BinanceRawTicker {
   s: string; // symbol
   c: string; // last price
-  P: string; // 24h price change %
+  o?: string; // 24h open price (present in both !ticker@arr and !miniTicker@arr)
+  P?: string; // 24h price change % (may be absent in !miniTicker@arr)
   q: string; // 24h quote volume (USDT)
   h: string; // 24h high
   l: string; // 24h low
@@ -175,6 +180,7 @@ export function useBinanceScanner(
   // Refs for 60 FPS high-frequency buffering without triggering React re-renders per tick
   const pairsMapRef = useRef<Map<string, MarketPair>>(new Map());
   const historyMapRef = useRef<Map<string, PricePoint[]>>(new Map());
+  const open24hMapRef = useRef<Map<string, number>>(new Map());
   const bookTickerRef = useRef<Map<string, { b: number; B: number; a: number; A: number }>>(new Map());
   const signalsRef = useRef<OpportunitySignal[]>([]);
   const cooldownsRef = useRef<SignalCooldownMap>({});
@@ -187,6 +193,7 @@ export function useBinanceScanner(
   const isFallbackRef = useRef<boolean>(false);
   const activeEndpointIdxRef = useRef<number>(0);
   const lastWsTickRef = useRef<number>(0);
+  const lastRealWsTickRef = useRef<number>(0);
   const selectedSymbolRef = useRef<string>(selectedSymbol);
 
   filtersRef.current = filters;
@@ -199,16 +206,21 @@ export function useBinanceScanner(
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let wsWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
     let fallbackInterval: ReturnType<typeof setInterval> | null = null;
+    let restRefreshInterval: ReturnType<typeof setInterval> | null = null;
     let reconnectAttempts = 0;
 
     const endpoints = marketMode === 'spot' ? SPOT_ENDPOINTS : FUTURES_ENDPOINTS;
     activeEndpointIdxRef.current = 0;
     isFallbackRef.current = false;
+    lastWsTickRef.current = 0;
+    lastRealWsTickRef.current = 0;
 
     // Reset market buffers when toggling Spot / USD-M Futures
     pairsMapRef.current.clear();
     historyMapRef.current.clear();
+    open24hMapRef.current.clear();
     bookTickerRef.current.clear();
     signalsRef.current = [];
     cooldownsRef.current = {};
@@ -279,7 +291,12 @@ export function useBinanceScanner(
             hist,
             now,
             nextPrice,
-            nextVol
+            nextVol,
+            {
+              retentionMs: ROLLING_BUFFER_RETENTION_MS,
+              targetWindowMs: ROLLING_1M_TARGET_MS,
+              minAnchorAgeMs: ROLLING_MIN_ANCHOR_AGE_MS,
+            }
           );
           historyMapRef.current.set(symbol, history);
 
@@ -305,100 +322,181 @@ export function useBinanceScanner(
       }, 650);
     };
 
-    const bootstrapRestTickers = async (endpoint: EndpointConfig) => {
-      try {
-        const [tickerRes, bookRes] = await Promise.allSettled([
-          fetch(endpoint.ticker24hrRest),
-          fetch(endpoint.bookTickerRest),
-        ]);
+    const bootstrapRestTickers = async (
+      candidateEndpoints: EndpointConfig[],
+      isSilentWsRefresh = false
+    ) => {
+      for (const endpoint of candidateEndpoints) {
+        if (disposed) return;
+        try {
+          const [tickerRes, bookRes] = await Promise.allSettled([
+            fetch(endpoint.ticker24hrRest),
+            fetch(endpoint.bookTickerRest),
+          ]);
 
-        if (bookRes.status === 'fulfilled' && bookRes.value.ok && !disposed) {
-          const rows = (await bookRes.value.json()) as Array<{
-            symbol: string;
-            bidPrice: string;
-            bidQty: string;
-            askPrice: string;
-            askQty: string;
-          }>;
-          for (const r of rows) {
-            if (!r.symbol?.endsWith('USDT')) continue;
-            bookTickerRef.current.set(r.symbol, {
-              b: Number(r.bidPrice) || 0,
-              B: Number(r.bidQty) || 0,
-              a: Number(r.askPrice) || 0,
-              A: Number(r.askQty) || 0,
-            });
+          if (bookRes.status === 'fulfilled' && bookRes.value.ok && !disposed) {
+            const rows = (await bookRes.value.json()) as Array<{
+              symbol: string;
+              bidPrice: string;
+              bidQty: string;
+              askPrice: string;
+              askQty: string;
+            }>;
+            if (Array.isArray(rows)) {
+              for (const r of rows) {
+                if (!r.symbol?.endsWith('USDT')) continue;
+                bookTickerRef.current.set(r.symbol, {
+                  b: Number(r.bidPrice) || 0,
+                  B: Number(r.bidQty) || 0,
+                  a: Number(r.askPrice) || 0,
+                  A: Number(r.askQty) || 0,
+                });
+              }
+            }
           }
+
+          if (tickerRes.status === 'fulfilled' && tickerRes.value.ok && !disposed) {
+            const rows = (await tickerRes.value.json()) as Array<{
+              symbol: string;
+              lastPrice: string;
+              openPrice?: string;
+              priceChangePercent?: string;
+              quoteVolume: string;
+              highPrice: string;
+              lowPrice: string;
+              bidPrice?: string;
+              bidQty?: string;
+              askPrice?: string;
+              askQty?: string;
+              count?: number;
+            }>;
+            if (!Array.isArray(rows)) continue;
+
+            const now = Date.now();
+            // If real WS resumed while this REST fetch was in flight, do not overwrite fresh WS ticks
+            if (isSilentWsRefresh && now - lastRealWsTickRef.current < 4000) {
+              return;
+            }
+
+            let loaded = 0;
+            for (const r of rows) {
+              if (!r.symbol?.endsWith('USDT')) continue;
+              const price = Number(r.lastPrice);
+              const quoteVol = Number(r.quoteVolume);
+              if (!Number.isFinite(price) || price <= 0) continue;
+
+              const open24h = Number(r.openPrice);
+              if (Number.isFinite(open24h) && open24h > 0) {
+                open24hMapRef.current.set(r.symbol, open24h);
+              }
+
+              const existing = pairsMapRef.current.get(r.symbol);
+              const change24hPct = compute24hChangePct(
+                price,
+                open24h,
+                r.priceChangePercent,
+                existing?.change24hPct ?? 0
+              );
+
+              const bt = bookTickerRef.current.get(r.symbol);
+              const bestBid = Number(r.bidPrice) || bt?.b || existing?.bestBid || price;
+              const bestBidQty = Number(r.bidQty) || bt?.B || existing?.bestBidQty || 0;
+              const bestAsk = Number(r.askPrice) || bt?.a || existing?.bestAsk || price;
+              const bestAskQty = Number(r.askQty) || bt?.A || existing?.bestAskQty || 0;
+              const bidPressurePct =
+                bestBidQty > 0 || bestAskQty > 0
+                  ? computeBidPressure(bestBid * bestBidQty, bestAsk * bestAskQty)
+                  : existing?.bidPressurePct ?? 50;
+
+              const existingHist = historyMapRef.current.get(r.symbol) ?? [];
+              let nextChange1mPct = existing?.change1mPct ?? 0;
+              let nextVolSurge = existing?.volumeSurgeRatio ?? 1;
+
+              if (isSilentWsRefresh || existingHist.length === 0) {
+                const rolled = updateRollingHistory(existingHist, now, price, quoteVol, {
+                  retentionMs: ROLLING_BUFFER_RETENTION_MS,
+                  targetWindowMs: ROLLING_1M_TARGET_MS,
+                  minAnchorAgeMs: ROLLING_MIN_ANCHOR_AGE_MS,
+                });
+                historyMapRef.current.set(r.symbol, rolled.history);
+                nextChange1mPct = rolled.change1mPct;
+                nextVolSurge = rolled.volumeSurgeRatio;
+              }
+
+              if (
+                !isSilentWsRefresh &&
+                existing &&
+                lastRealWsTickRef.current > 0 &&
+                existing.updatedAt > now - 15_000
+              ) {
+                pairsMapRef.current.set(r.symbol, {
+                  ...existing,
+                  change24hPct:
+                    Math.abs(existing.change24hPct) > 0.0001 ? existing.change24hPct : change24hPct,
+                  high24h: existing.high24h || Number(r.highPrice) || price,
+                  low24h: existing.low24h || Number(r.lowPrice) || price,
+                  bestBid,
+                  bestBidQty,
+                  bestAsk,
+                  bestAskQty,
+                  bidPressurePct,
+                });
+              } else {
+                pairsMapRef.current.set(r.symbol, {
+                  symbol: r.symbol,
+                  baseAsset: stripUsdt(r.symbol),
+                  price,
+                  prevPrice: existing?.price ?? price,
+                  change24hPct,
+                  change1mPct: nextChange1mPct,
+                  quoteVolume24h: quoteVol,
+                  volumeSurgeRatio: nextVolSurge,
+                  high24h: Number(r.highPrice) || price,
+                  low24h: Number(r.lowPrice) || price,
+                  bestBid,
+                  bestBidQty,
+                  bestAsk,
+                  bestAskQty,
+                  bidPressurePct,
+                  trades24h: Number(r.count) || 0,
+                  updatedAt: now,
+                });
+              }
+              loaded++;
+            }
+            if (loaded > 0) {
+              lastWsTickRef.current = now;
+              return;
+            }
+          }
+        } catch {
+          // Try next REST mirror endpoint
         }
-
-        if (tickerRes.status === 'fulfilled' && tickerRes.value.ok && !disposed) {
-          const rows = (await tickerRes.value.json()) as Array<{
-            symbol: string;
-            lastPrice: string;
-            priceChangePercent: string;
-            quoteVolume: string;
-            highPrice: string;
-            lowPrice: string;
-            bidPrice?: string;
-            bidQty?: string;
-            askPrice?: string;
-            askQty?: string;
-            count?: number;
-          }>;
-          const now = Date.now();
-          let loaded = 0;
-          for (const r of rows) {
-            if (!r.symbol?.endsWith('USDT')) continue;
-            const price = Number(r.lastPrice);
-            const quoteVol = Number(r.quoteVolume);
-            if (!Number.isFinite(price) || price <= 0) continue;
-
-            const bt = bookTickerRef.current.get(r.symbol);
-            const bestBid = Number(r.bidPrice) || bt?.b || price;
-            const bestBidQty = Number(r.bidQty) || bt?.B || 0;
-            const bestAsk = Number(r.askPrice) || bt?.a || price;
-            const bestAskQty = Number(r.askQty) || bt?.A || 0;
-            const bidPressurePct =
-              bestBidQty > 0 || bestAskQty > 0
-                ? computeBidPressure(bestBid * bestBidQty, bestAsk * bestAskQty)
-                : 50;
-
-            pairsMapRef.current.set(r.symbol, {
-              symbol: r.symbol,
-              baseAsset: stripUsdt(r.symbol),
-              price,
-              prevPrice: price,
-              change24hPct: Number(r.priceChangePercent) || 0,
-              change1mPct: 0,
-              quoteVolume24h: quoteVol,
-              volumeSurgeRatio: 1,
-              high24h: Number(r.highPrice) || price,
-              low24h: Number(r.lowPrice) || price,
-              bestBid,
-              bestBidQty,
-              bestAsk,
-              bestAskQty,
-              bidPressurePct,
-              trades24h: Number(r.count) || 0,
-              updatedAt: now,
-            });
-            historyMapRef.current.set(r.symbol, [{ ts: now, price, quoteVolume: quoteVol }]);
-            loaded++;
-          }
-          if (loaded > 0) {
-            lastWsTickRef.current = now;
-          }
-        }
-      } catch {
-        // Ignore optional REST bootstrap error
       }
     };
 
     const connect = () => {
       if (disposed) return;
-      const ep = endpoints[activeEndpointIdxRef.current % endpoints.length];
+      const startIdx = activeEndpointIdxRef.current % endpoints.length;
+      const ep = endpoints[startIdx];
+      const orderedRestEndpoints = [
+        ...endpoints.slice(startIdx),
+        ...endpoints.slice(0, startIdx),
+      ];
       if (pairsMapRef.current.size === 0) {
-        void bootstrapRestTickers(ep);
+        void bootstrapRestTickers(orderedRestEndpoints, false);
+      }
+
+      let receivedMessageOnThisSocket = false;
+      if (wsWatchdogTimer) clearTimeout(wsWatchdogTimer);
+      if (endpoints.length > 1) {
+        wsWatchdogTimer = setTimeout(() => {
+          if (!disposed && !receivedMessageOnThisSocket) {
+            activeEndpointIdxRef.current = (activeEndpointIdxRef.current + 1) % endpoints.length;
+            closeSocketCleanly(ws);
+            connect();
+          }
+        }, 3500);
       }
 
       if (fallbackTimer) clearTimeout(fallbackTimer);
@@ -448,7 +546,13 @@ export function useBinanceScanner(
         if (payload.length === 0) return;
 
         const now = Date.now();
+        receivedMessageOnThisSocket = true;
+        if (wsWatchdogTimer) {
+          clearTimeout(wsWatchdogTimer);
+          wsWatchdogTimer = null;
+        }
         lastWsTickRef.current = now;
+        lastRealWsTickRef.current = now;
         if (isFallbackRef.current) {
           isFallbackRef.current = false;
           if (fallbackInterval) {
@@ -470,15 +574,35 @@ export function useBinanceScanner(
             hist,
             now,
             price,
-            quoteVol
+            quoteVol,
+            {
+              retentionMs: ROLLING_BUFFER_RETENTION_MS,
+              targetWindowMs: ROLLING_1M_TARGET_MS,
+              minAnchorAgeMs: ROLLING_MIN_ANCHOR_AGE_MS,
+            }
           );
           historyMapRef.current.set(t.s, history);
 
+          const rawOpen24h = Number(t.o);
+          if (Number.isFinite(rawOpen24h) && rawOpen24h > 0) {
+            open24hMapRef.current.set(t.s, rawOpen24h);
+          }
+          const open24h =
+            Number.isFinite(rawOpen24h) && rawOpen24h > 0
+              ? rawOpen24h
+              : open24hMapRef.current.get(t.s);
+          const change24hPct = compute24hChangePct(
+            price,
+            open24h,
+            t.P,
+            existing?.change24hPct ?? 0
+          );
+
           const bt = bookTickerRef.current.get(t.s);
-          const bestBid = Number(t.b) || bt?.b || price;
-          const bestBidQty = Number(t.B) || bt?.B || 0;
-          const bestAsk = Number(t.a) || bt?.a || price;
-          const bestAskQty = Number(t.A) || bt?.A || 0;
+          const bestBid = Number(t.b) || bt?.b || existing?.bestBid || price;
+          const bestBidQty = Number(t.B) || bt?.B || existing?.bestBidQty || 0;
+          const bestAsk = Number(t.a) || bt?.a || existing?.bestAsk || price;
+          const bestAskQty = Number(t.A) || bt?.A || existing?.bestAskQty || 0;
 
           let bidPressurePct = existing?.bidPressurePct ?? 50;
           if (bestBidQty > 0 || bestAskQty > 0) {
@@ -492,18 +616,18 @@ export function useBinanceScanner(
             baseAsset: stripUsdt(t.s),
             price,
             prevPrice: existing?.price ?? price,
-            change24hPct: Number(t.P) || 0,
+            change24hPct,
             change1mPct,
             quoteVolume24h: quoteVol,
             volumeSurgeRatio,
-            high24h: Number(t.h) || price,
-            low24h: Number(t.l) || price,
+            high24h: Number(t.h) || existing?.high24h || price,
+            low24h: Number(t.l) || existing?.low24h || price,
             bestBid,
             bestBidQty,
             bestAsk,
             bestAskQty,
             bidPressurePct,
-            trades24h: Number(t.n) || 0,
+            trades24h: Number(t.n) || existing?.trades24h || 0,
             updatedAt: now,
           });
         }
@@ -516,8 +640,13 @@ export function useBinanceScanner(
 
       ws.onclose = () => {
         if (disposed) return;
+        if (wsWatchdogTimer) {
+          clearTimeout(wsWatchdogTimer);
+          wsWatchdogTimer = null;
+        }
         reconnectAttempts++;
-        if (reconnectAttempts <= endpoints.length && pairsMapRef.current.size === 0) {
+        // Always rotate mirror when this WS socket closed without delivering any ticks (even if REST already populated pairs)
+        if (!receivedMessageOnThisSocket && endpoints.length > 1) {
           activeEndpointIdxRef.current = (activeEndpointIdxRef.current + 1) % endpoints.length;
         }
         if (reconnectAttempts >= 2 && pairsMapRef.current.size === 0) {
@@ -526,7 +655,9 @@ export function useBinanceScanner(
           setConnectionStatus('reconnecting');
         }
 
-        const backoff = Math.min(15_000, 1200 * Math.pow(1.6, Math.min(reconnectAttempts, 6)));
+        const backoff = !receivedMessageOnThisSocket && reconnectAttempts <= endpoints.length
+          ? 450
+          : Math.min(15_000, 1200 * Math.pow(1.6, Math.min(reconnectAttempts, 6)));
         reconnectTimer = setTimeout(() => {
           connect();
         }, backoff);
@@ -534,6 +665,16 @@ export function useBinanceScanner(
     };
 
     connect();
+
+    // Silent-WS REST safety net: if WS is blocked/silent > 5.5s, poll /ticker/24hr so 1m % and 24h % stay live
+    restRefreshInterval = setInterval(() => {
+      if (disposed || isFallbackRef.current) return;
+      if (Date.now() - lastRealWsTickRef.current > 5500) {
+        const startIdx = activeEndpointIdxRef.current % endpoints.length;
+        const ordered = [...endpoints.slice(startIdx), ...endpoints.slice(0, startIdx)];
+        void bootstrapRestTickers(ordered, true);
+      }
+    }, 5500);
 
     // Throttled 300ms UI flush loop (keeps React at smooth 60 FPS under heavy tick volume)
     const uiFlushInterval = setInterval(() => {
@@ -571,7 +712,9 @@ export function useBinanceScanner(
       closeSocketCleanly(ws);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (wsWatchdogTimer) clearTimeout(wsWatchdogTimer);
       if (fallbackInterval) clearInterval(fallbackInterval);
+      if (restRefreshInterval) clearInterval(restRefreshInterval);
       clearInterval(uiFlushInterval);
     };
   }, [marketMode, reconnectNonce]);

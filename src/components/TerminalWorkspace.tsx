@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -31,6 +31,7 @@ import { useTechnicalAnalysis } from '../hooks/useTechnicalAnalysis';
 import { useFullTradeSignals } from '../hooks/useFullTradeSignals';
 import { useCryptoNews } from '../hooks/useCryptoNews';
 import { usePaperTradingEngine } from '../hooks/usePaperTradingEngine';
+import { useAdaptivePaperLab } from '../hooks/useAdaptivePaperLab';
 import { useStrategyRunner } from '../hooks/useStrategyRunner';
 import { ThemeToggleButton } from '../hooks/useTheme';
 import { CoinIcon } from './CoinIcon';
@@ -45,6 +46,24 @@ import { SignalsWorkspace } from './SignalsWorkspace';
 import { PaperTradingPage } from './PaperTradingPage';
 import { MoneyPlansPage } from './MoneyPlansPage';
 import { StrategyArenaPage } from './StrategyArenaPage';
+import { Bot } from 'lucide-react';
+import { AiQuantAgentDrawer, type AiDrawerTab } from './AiQuantAgentDrawer';
+import {
+  apiGetAiBrainState,
+  apiSaveAiBrainState,
+  type AiAgentConfigStatus,
+} from '../services/apiClient';
+import { diagnoseClosedTradeLoss } from '../services/aiQuantAgent';
+import {
+  getUtcSessionBucket,
+  learnFromClosedTrade,
+  loadLocalBrainState,
+  resetLocalBrainState,
+  saveLocalBrainState,
+  scoreTradeSetup,
+  summarizeBrainStrengths,
+  type OnlineBrainState,
+} from '../services/onlineQuantAlgo';
 import { NewsFeed } from './NewsFeed';
 import { FiltersPanel } from './FiltersPanel';
 
@@ -90,6 +109,9 @@ export interface TerminalWorkspaceProps {
     suggestedUsd: number;
   }) => void;
   onOpenLiveExecutionFromOrder?: (request: ManualOrderRequest) => void;
+  aiConfig?: AiAgentConfigStatus;
+  onRefreshAiConfig?: () => Promise<void>;
+  onOpenAiSettings?: () => void;
 }
 
 export function TerminalWorkspace({
@@ -111,6 +133,19 @@ export function TerminalWorkspace({
   cloudStrategies,
   onOpenLiveExecutionFromSignal,
   onOpenLiveExecutionFromOrder,
+  aiConfig = {
+    hasKey: false,
+    maskedKey: null,
+    model: 'gemini-3.8-flash',
+    enabled: false,
+    preTradeVeto: false,
+    autoOptimizeInterval: 10,
+    hourlyCallLimit: 0,
+    autoDiagnoseLosses: true,
+    callsUsedLastHour: 0,
+  },
+  onRefreshAiConfig = async () => {},
+  onOpenAiSettings = () => {},
 }: TerminalWorkspaceProps) {
   const [activeSection, setActiveSection] = useState<NavSection>('radar');
   const [marketMode, setMarketMode] = useState<MarketMode>(initialMarketMode);
@@ -191,6 +226,110 @@ export function TerminalWorkspace({
     [onPersistPreferences]
   );
 
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [aiDrawerTab, setAiDrawerTab] = useState<AiDrawerTab>('copilot');
+  const [aiDrawerStrategyId, setAiDrawerStrategyId] = useState<string | null>(null);
+  const [brainState, setBrainState] = useState<OnlineBrainState>(() => loadLocalBrainState());
+  const brainStateRef = useRef<OnlineBrainState>(brainState);
+  brainStateRef.current = brainState;
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    void apiGetAiBrainState().then((res) => {
+      if (res.ok && res.state && typeof res.state === 'object' && 'buckets' in res.state) {
+        const remote = res.state as unknown as OnlineBrainState;
+        if ((remote.totalTradesLearned ?? 0) > brainStateRef.current.totalTradesLearned) {
+          setBrainState(remote);
+          saveLocalBrainState(remote);
+        }
+      }
+    });
+  }, [isAuthenticated]);
+
+  const paperRef = useRef<{ attachTradeAutopsy?: (id: string, autopsy: NonNullable<import('../types/market').PaperTrade['aiAutopsy']>) => void }>({});
+
+  const handleTradeClosed = useCallback(
+    (closedTrade: import('../types/market').PaperTrade) => {
+      const { nextState } = learnFromClosedTrade(closedTrade, brainStateRef.current, {
+        regime: closedTrade.entryContext?.regime,
+        btcAlignment: closedTrade.entryContext?.btcBias,
+      });
+      setBrainState(nextState);
+      saveLocalBrainState(nextState);
+      if (isAuthenticated) {
+        void apiSaveAiBrainState({
+          state: nextState as unknown as Record<string, unknown>,
+          totalTradesLearned: nextState.totalTradesLearned,
+          version: nextState.version,
+        });
+      }
+
+      if (
+        closedTrade.realizedPnlUsd < 0 &&
+        !closedTrade.aiAutopsy &&
+        aiConfig.enabled &&
+        aiConfig.autoDiagnoseLosses
+      ) {
+        const edge = scoreTradeSetup(
+          {
+            symbol: closedTrade.symbol,
+            style: closedTrade.style,
+            regime: closedTrade.entryContext?.regime,
+            btcAlignment: closedTrade.entryContext?.btcBias,
+            timestampMs: closedTrade.filledAt ?? closedTrade.createdAt,
+          },
+          nextState
+        );
+        void diagnoseClosedTradeLoss({
+          tradeId: closedTrade.id,
+          symbol: closedTrade.symbol,
+          marketMode: closedTrade.marketMode,
+          direction: closedTrade.direction,
+          style: closedTrade.style,
+          entryPrice: closedTrade.avgEntryPrice,
+          exitPrice: closedTrade.exitPrice ?? closedTrade.currentPrice,
+          stopLoss: closedTrade.initialStopLoss,
+          tp1: closedTrade.tp1,
+          netPnlUsd: closedTrade.realizedPnlUsd,
+          mfeR: closedTrade.mfeR,
+          maeR: closedTrade.maeR,
+          exitReason: closedTrade.exitReason ?? undefined,
+          deterministicTags: closedTrade.postMortem?.causes,
+          entryIndicators: closedTrade.triggerSnapshot?.indicators,
+          brainBuckets: edge.bucketBreakdown.map((b) => ({
+            label: b.label,
+            score: b.score,
+            rawCount: b.rawCount,
+          })),
+          sessionUtc: getUtcSessionBucket(closedTrade.filledAt ?? closedTrade.createdAt),
+        }).then((autopsy) => {
+          if (autopsy.ok && autopsy.rootCauseTitle && autopsy.actionableLesson) {
+            paperRef.current.attachTradeAutopsy?.(closedTrade.id, {
+              rootCauseTitle: autopsy.rootCauseTitle,
+              plainExplanation: autopsy.plainExplanation || '',
+              actionableLesson: autopsy.actionableLesson,
+              category: autopsy.category || 'GENERAL',
+              confidence: autopsy.confidence ?? 0.65,
+            });
+            void onRefreshAiConfig();
+          }
+        });
+      }
+    },
+    [isAuthenticated, aiConfig.enabled, aiConfig.autoDiagnoseLosses, onRefreshAiConfig]
+  );
+
+  const openAiDrawer = useCallback((tab: AiDrawerTab = 'copilot', strategyId: string | null = null) => {
+    setAiDrawerTab(tab);
+    setAiDrawerStrategyId(strategyId);
+    setAiDrawerOpen(true);
+  }, []);
+
+  const newsHeadlines = useMemo(
+    () => news.articles.slice(0, 5).map((a) => a.title),
+    [news.articles]
+  );
+
   const paper = usePaperTradingEngine({
     marketMode,
     signals: tradeSignals.allSignals,
@@ -199,6 +338,22 @@ export function TerminalWorkspace({
     orderBook: scanner.orderBook,
     cloudMoneyPlanJson,
     onSyncMoneyPlanJson: handleSyncMoneyPlanJson,
+    aiAgentConfig: aiConfig,
+    newsHeadlines,
+    onTradeClosed: handleTradeClosed,
+  });
+  paperRef.current.attachTradeAutopsy = paper.attachTradeAutopsy;
+
+  const adaptivePaper = useAdaptivePaperLab({
+    marketMode,
+    pairs: scanner.pairs,
+    signals: tradeSignals.allSignals,
+    normalSpotTrades: paper.spotTrades,
+    normalFuturesTrades: paper.futuresTrades,
+    spotSettings: paper.spotSettings,
+    futuresSettings: paper.futuresSettings,
+    getLiveMarketQuote: paper.getLiveMarketQuote,
+    onNotify: paper.notifyChartAlert,
   });
 
   const arena = useStrategyRunner({
@@ -210,6 +365,9 @@ export function TerminalWorkspace({
     aggressorFlow: scanner.aggressorFlow,
     allMoneyPlans: paper.allPlans,
     globalActivePlan: paper.activePlan,
+    aiAgentConfig: aiConfig,
+    newsHeadlines,
+    onTradeClosed: handleTradeClosed,
     getLiveMarketQuote: paper.getLiveMarketQuote,
   });
 
@@ -392,15 +550,17 @@ export function TerminalWorkspace({
           canInstallApp={canInstallApp}
           onInstallApp={onInstallApp}
           onOpenOrderBook={() => setMobileBookOpen(true)}
+          onOpenAiAgent={() => openAiDrawer('copilot')}
+          aiAgentActive={aiConfig.hasKey && aiConfig.enabled}
         />
 
         {/* Mobile / Tablet Sticky Header */}
-        <header className="flex lg:hidden shrink-0 flex-col border-b border-slate-200 dark:border-white/[0.06] bg-white/95 dark:bg-[#0B0C0E]/95 px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] backdrop-blur-md">
-          <div className="flex items-center justify-between gap-2">
+        <header className="flex lg:hidden shrink-0 flex-col border-b border-slate-200 dark:border-white/[0.06] bg-white/95 dark:bg-[#0B0C0E]/95 px-2.5 py-2 pt-[max(0.5rem,env(safe-area-inset-top))] backdrop-blur-md">
+          <div className="flex items-center justify-between gap-1">
             <button
               type="button"
               onClick={onNavigateLanding}
-              className="flex items-center gap-1.5 min-w-0 pr-1"
+              className="flex items-center gap-1.5 shrink-0 pr-1"
             >
               <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#4B7BFF] to-[#3358D4]">
                 <Radar className="h-4 w-4 text-white" />
@@ -411,13 +571,24 @@ export function TerminalWorkspace({
                   }`}
                 />
               </span>
-              <span className="hidden min-[410px]:inline text-xs sm:text-sm font-extrabold tracking-wider text-slate-900 dark:text-white truncate">
+              <span className="hidden sm:inline text-xs sm:text-sm font-extrabold tracking-wider text-slate-900 dark:text-white truncate">
                 DEPTHFLOW
               </span>
             </button>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
               {/* Compact Spot / Futures Switch */}
+              <button
+                type="button"
+                onClick={() => openAiDrawer('copilot')}
+                aria-label="Open Gemini AI Quant Agent"
+                className="relative flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#14161E] text-[#4B7BFF]"
+              >
+                <Bot className="h-4 w-4" />
+                {aiConfig.hasKey && aiConfig.enabled && (
+                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                )}
+              </button>
               <div
                 role="tablist"
                 aria-label="Mobile Market Mode"
@@ -428,7 +599,7 @@ export function TerminalWorkspace({
                   role="tab"
                   aria-selected={marketMode === 'spot'}
                   onClick={() => handleMarketModeChange('spot')}
-                  className={`min-h-[36px] rounded-lg px-2.5 text-[11px] font-bold transition-colors ${
+                  className={`min-h-[34px] rounded-lg px-2 text-[11px] font-bold transition-colors ${
                     marketMode === 'spot'
                       ? 'bg-[#4B7BFF] text-white'
                       : 'text-slate-600 dark:text-[#848899]'
@@ -441,7 +612,7 @@ export function TerminalWorkspace({
                   role="tab"
                   aria-selected={marketMode === 'futures'}
                   onClick={() => handleMarketModeChange('futures')}
-                  className={`min-h-[36px] rounded-lg px-2.5 text-[11px] font-bold transition-colors ${
+                  className={`min-h-[34px] rounded-lg px-2 text-[11px] font-bold transition-colors ${
                     marketMode === 'futures'
                       ? 'bg-[#4B7BFF] text-white'
                       : 'text-slate-600 dark:text-[#848899]'
@@ -618,6 +789,11 @@ export function TerminalWorkspace({
                 onOpenChart={() => setActiveSection('chart')}
                 coinSignals={tradeSignals.coinSignals}
                 allSignals={tradeSignals.allSignals}
+                regime={tradeSignals.regime}
+                btcBias={tradeSignals.btcBias}
+                derivatives={tradeSignals.derivatives}
+                strictAPlusOnly={tradeSignals.strictAPlusOnly}
+                onToggleStrictAPlus={tradeSignals.setStrictAPlusOnly}
                 pairs={scanner.pairs}
                 liveSelectedPrice={liveSelectedPrice}
                 signalsLoading={tradeSignals.loading}
@@ -631,6 +807,7 @@ export function TerminalWorkspace({
                 onLoadSignalIntoTicket={handleLoadSignalInTicket}
                 onOpenPaperLab={() => setActiveSection('paper')}
                 onExecuteOnBinance={handleExecuteSignalLive}
+                brainState={brainState}
               />
             )}
 
@@ -664,10 +841,15 @@ export function TerminalWorkspace({
                 onSubmitManualOrder={paper.submitManualOrder}
                 onManualCloseTrade={paper.manualCloseTrade}
                 onCancelPendingOrder={paper.cancelPendingOrder}
+                onModifyTradeLevels={paper.modifyTradeLevels}
+                onReversePosition={paper.reversePosition}
+                onNotifyChartAlert={paper.notifyChartAlert}
                 onResetPortfolio={paper.resetPortfolio}
                 onExportCsv={paper.exportCsv}
                 onOpenMoneyPlans={() => setActiveSection('money')}
                 onExecuteLiveRequest={onOpenLiveExecutionFromOrder}
+                adaptive={adaptivePaper}
+                onOpenAiOptimizer={() => openAiDrawer('optimizer')}
               />
             )}
 
@@ -717,6 +899,7 @@ export function TerminalWorkspace({
                 onRunWindowBacktest={arena.runWindowBacktest}
                 onViewSignalOnChart={handleViewSignalOnChart}
                 onExecuteSignalLive={handleExecuteSignalLive}
+                onAiOptimizeStrategy={(id) => openAiDrawer('optimizer', id)}
                 isAuthenticated={isAuthenticated}
                 onSyncStrategiesCloud={
                   onSyncStrategiesToCloud
@@ -855,6 +1038,86 @@ export function TerminalWorkspace({
         onOpenSettings={userEmail ? onOpenSettings : onOpenAuth}
         canInstallApp={canInstallApp}
         onInstallApp={onInstallApp}
+      />
+      <AiQuantAgentDrawer
+        isOpen={aiDrawerOpen}
+        initialTab={aiDrawerTab}
+        initialStrategyId={aiDrawerStrategyId}
+        aiConfig={aiConfig}
+        marketMode={marketMode}
+        selectedSymbol={selectedSymbol}
+        strategies={arena.strategies}
+        strategyWindows={arena.windows}
+        workspaceSnapshot={{
+          marketMode,
+          selectedSymbol,
+          taSummary: ta.report
+            ? {
+                verdict: ta.report.verdict,
+                compositeScore: ta.report.compositeScore,
+                rsi14: ta.report.numericSummary?.rsi14 ?? null,
+              }
+            : null,
+          arenaSummary: arena.windows.slice(0, 6).map((w) => ({
+            name: w.strategy.name,
+            marketMode: w.strategy.marketMode,
+            timeframe: w.strategy.timeframe,
+            winRatePct: w.stats.winRatePct,
+            closedCount: w.stats.closedCount,
+          })),
+          paperLabScorecard: {
+            normalWinRate: paper.stats.winRatePct,
+            normalNetPnl: paper.stats.realizedPnlUsd,
+            improvedVersion: adaptivePaper.profile.version,
+          },
+          recentLosses: (marketMode === 'spot' ? paper.spotTrades : paper.futuresTrades)
+            .filter((t) => t.status === 'CLOSED_LOSS')
+            .slice(0, 5)
+            .map((t) => ({
+              symbol: t.symbol,
+              direction: t.direction,
+              pnlUsd: t.realizedPnlUsd,
+              exitReason: t.exitReason,
+            })),
+          brainSummary: (() => {
+            const { strongest, weakest } = summarizeBrainStrengths(brainState);
+            return {
+              totalTradesLearned: brainState.totalTradesLearned,
+              strongestBuckets: strongest.map((b) => ({
+                label: b.label,
+                score: b.score,
+                count: b.rawCount,
+              })),
+              weakestBuckets: weakest.map((b) => ({
+                label: b.label,
+                score: b.score,
+                count: b.rawCount,
+              })),
+            };
+          })(),
+        }}
+        brainState={brainState}
+        onResetBrain={() => {
+          const fresh = resetLocalBrainState();
+          setBrainState(fresh);
+          if (isAuthenticated) {
+            void apiSaveAiBrainState({
+              state: fresh as unknown as Record<string, unknown>,
+              totalTradesLearned: 0,
+              version: 1,
+            });
+          }
+        }}
+        onClose={() => setAiDrawerOpen(false)}
+        onOpenAiSettings={onOpenAiSettings}
+        onRefreshAiConfig={onRefreshAiConfig}
+        onImportStrategy={(strat) => {
+          const saved = arena.saveStrategy(strat);
+          arena.spawnWindow(saved);
+        }}
+        onUpdateStrategy={(strat) => {
+          arena.saveStrategy(strat);
+        }}
       />
     </div>
   );

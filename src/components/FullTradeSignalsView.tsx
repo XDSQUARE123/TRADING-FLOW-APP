@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Ban,
+  BookOpen,
   CandlestickChart,
+  CheckCircle2,
+  ChevronDown,
   Clock,
   FlaskConical,
   RefreshCw,
@@ -12,23 +17,43 @@ import {
   ShieldCheck,
   Sparkles,
   Target,
+  TrendingDown,
+  TrendingUp,
   Zap,
 } from 'lucide-react';
 import type {
+  BtcAlignmentInfo,
+  BtcMacroBias,
   FullTradeSignal,
+  FuturesDerivativesSnapshot,
+  MarketMode,
   MarketPair,
+  MarketRegimeInfo,
   MoneyManagementPlan,
   PaperTrade,
   TradeStyle,
 } from '../types/market';
-import { formatPrice, formatSignedPct, formatTimeClock, stripUsdt } from '../utils/format';
+import {
+  formatCompactUsd,
+  formatPrice,
+  formatSignedPct,
+  formatTimeClock,
+  stripUsdt,
+} from '../utils/format';
 import { CoinIcon } from './CoinIcon';
 import { TriggerAuditCollapsible } from './TriggerAuditCollapsible';
+import { scoreTradeSetup, type OnlineBrainState } from '../services/onlineQuantAlgo';
 
 interface FullTradeSignalsViewProps {
   selectedSymbol: string;
+  marketMode: MarketMode;
   coinSignals: FullTradeSignal[];
   allSignals: FullTradeSignal[];
+  regime: MarketRegimeInfo | null;
+  btcBias: BtcMacroBias | null;
+  derivatives: FuturesDerivativesSnapshot | null;
+  strictAPlusOnly: boolean;
+  onToggleStrictAPlus: (val: boolean) => void;
   pairs: MarketPair[];
   liveSelectedPrice: number;
   loading: boolean;
@@ -42,6 +67,7 @@ interface FullTradeSignalsViewProps {
   onLoadInTicket: (signal: FullTradeSignal) => void;
   onOpenPaperLab: () => void;
   onExecuteOnBinance?: (signal: FullTradeSignal) => void;
+  brainState?: OnlineBrainState;
 }
 
 type SignalScope = 'selected' | 'market';
@@ -79,6 +105,47 @@ function getStyleMeta(style: TradeStyle): { label: string; colorClass: string } 
         label: 'SWING',
         colorClass: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
       };
+  }
+}
+
+function getBtcBadgeClass(alignment: BtcAlignmentInfo): string {
+  switch (alignment.status) {
+    case 'TAILWIND':
+      return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300';
+    case 'HEADWIND':
+      return 'border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300';
+    case 'BTC_SELF':
+      return 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300';
+    default:
+      return 'border-slate-300 dark:border-white/[0.1] bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-[#9CA2B4]';
+  }
+}
+
+function getRegimeBadgeClass(regime: MarketRegimeInfo['regime']): string {
+  switch (regime) {
+    case 'TRENDING_UP':
+      return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300';
+    case 'TRENDING_DOWN':
+      return 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300';
+    case 'VOLATILITY_SQUEEZE':
+      return 'border-purple-500/35 bg-purple-500/12 text-purple-700 dark:text-[#E0A3FF]';
+    case 'RANGING_CHOP':
+    default:
+      return 'border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300';
+  }
+}
+
+function getDerivativesBadgeClass(cls: FuturesDerivativesSnapshot['classification']): string {
+  switch (cls) {
+    case 'STRONG_TREND':
+      return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300';
+    case 'CROWDED_LONGS':
+    case 'CROWDED_SHORTS':
+      return 'border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300';
+    case 'SHORT_SQUEEZE_WEAK':
+      return 'border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300';
+    default:
+      return 'border-slate-300 dark:border-white/[0.1] bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-[#9CA2B4]';
   }
 }
 
@@ -154,10 +221,144 @@ function getPaperBadge(trade: PaperTrade | undefined): {
   }
 }
 
+function StrategyBlueprintCollapsible({
+  signal,
+}: {
+  signal: FullTradeSignal;
+}) {
+  const [open, setOpen] = useState(false);
+  const blueprint = signal.strategyBlueprint;
+  const factors = signal.confluenceBreakdown ?? [];
+  if (!blueprint && factors.length === 0) return null;
+
+  return (
+    <div className="mt-2 border-t border-slate-200/80 dark:border-white/[0.06] pt-2">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        data-testid="blueprint-toggle"
+        className="flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-left text-[11px] font-semibold text-slate-700 dark:text-[#C8CDDC] hover:bg-slate-200/60 dark:hover:bg-white/[0.05] transition-colors"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <BookOpen className="h-3.5 w-3.5 text-[#4B7BFF]" />
+          <span>Strategy Blueprint &amp; Confluence Breakdown</span>
+        </span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 text-slate-500 dark:text-[#848899] transition-transform ${
+            open ? 'rotate-180' : ''
+          }`}
+        />
+      </button>
+
+      {open && (
+        <div
+          data-testid="blueprint-content"
+          className="mt-2 space-y-2.5 rounded-xl border border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#0F1117] p-3 text-[11px]"
+        >
+          {blueprint && (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  {blueprint.styleName}
+                </span>
+                <span className="font-mono text-[10px] text-slate-500 dark:text-[#848899]">
+                  {blueprint.timeframe}
+                </span>
+              </div>
+              <p className="text-slate-600 dark:text-[#9CA2B4] leading-relaxed">
+                {blueprint.summary}
+              </p>
+              <ul className="space-y-1 pt-0.5 text-slate-700 dark:text-[#C8CDDC]">
+                {blueprint.rules.map((rule, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[#4B7BFF]" />
+                    <span>{rule}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {factors.length > 0 && (
+            <div className="space-y-1.5 border-t border-slate-200/80 dark:border-white/[0.06] pt-2">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-[#848899]">
+                Live Factor Score Contributions
+              </div>
+              <div className="space-y-1">
+                {factors.map((f) => {
+                  const statusColor =
+                    f.status === 'PASS'
+                      ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border-emerald-500/30'
+                      : f.status === 'BLOCK'
+                        ? 'text-rose-700 dark:text-rose-300 bg-rose-500/12 border-rose-500/35'
+                        : f.status === 'WARN'
+                          ? 'text-amber-800 dark:text-amber-300 bg-amber-500/12 border-amber-500/35'
+                          : 'text-slate-600 dark:text-[#9CA2B4] bg-slate-100 dark:bg-white/[0.05] border-slate-200 dark:border-white/[0.08]';
+                  const deltaText =
+                    f.scoreDelta > 0
+                      ? `+${f.scoreDelta}`
+                      : f.scoreDelta < 0
+                        ? `${f.scoreDelta}`
+                        : '0';
+                  return (
+                    <div
+                      key={f.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/70 dark:border-white/[0.05] bg-slate-50/80 dark:bg-[#141720] px-2.5 py-1.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-slate-800 dark:text-white">
+                            {f.label}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-500 dark:text-[#8B90A2] truncate">
+                            {f.value}
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] text-slate-500 dark:text-[#848899]">
+                          {f.detail}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 font-mono tabular-nums">
+                        <span
+                          className={`text-[10.5px] font-bold ${
+                            f.scoreDelta > 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : f.scoreDelta < 0
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-slate-500 dark:text-[#848899]'
+                          }`}
+                        >
+                          {deltaText} pts
+                        </span>
+                        <span
+                          className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-bold ${statusColor}`}
+                        >
+                          {f.status}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function FullTradeSignalsView({
   selectedSymbol,
+  marketMode,
   coinSignals,
   allSignals,
+  regime,
+  btcBias,
+  derivatives,
+  strictAPlusOnly,
+  onToggleStrictAPlus,
   pairs,
   liveSelectedPrice,
   loading,
@@ -171,6 +372,7 @@ export function FullTradeSignalsView({
   onLoadInTicket,
   onOpenPaperLab,
   onExecuteOnBinance,
+  brainState,
 }: FullTradeSignalsViewProps) {
   const [scope, setScope] = useState<SignalScope>('market');
   const [styleFilter, setStyleFilter] = useState<StyleFilter>('ALL');
@@ -207,11 +409,196 @@ export function FullTradeSignalsView({
     return counts;
   }, [baseList]);
 
+  const aPlusCounts = useMemo(() => {
+    let passed = 0;
+    let wait = 0;
+    for (const s of filteredSignals) {
+      if (s.isBearishWarning) continue;
+      if (s.aPlusStatus === 'PASSED') passed++;
+      else if (s.aPlusStatus === 'BLOCKED') wait++;
+    }
+    return { passed, wait };
+  }, [filteredSignals]);
+
   const selectedBase = stripUsdt(selectedSymbol);
 
   return (
     <div className="space-y-4" data-testid="full-trade-signals-view">
-      {/* Scope & Style Controls Bar */}
+      {/* Compact Derivatives & Regime Strip — STRICTLY HIDDEN IN SPOT MODE */}
+      {marketMode === 'futures' && (
+        <div
+          data-testid="derivatives-regime-strip"
+          className="glass-surface rounded-2xl border border-slate-200 dark:border-white/[0.06] p-3.5 sm:p-4"
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 font-mono tabular-nums">
+            {/* 1. Market Regime (ADX 14 + BB Width) */}
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-slate-50/80 dark:bg-[#12141B] px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-sans text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#848899]">
+                  {selectedBase} Regime (ADX 14)
+                </span>
+                {regime && (
+                  <span
+                    className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-bold uppercase ${getRegimeBadgeClass(
+                      regime.regime
+                    )}`}
+                  >
+                    {regime.label}
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2.5 text-xs">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  ADX {regime ? regime.adx14.toFixed(1) : '--'}
+                </span>
+                <span className="text-[11px] text-slate-600 dark:text-[#9CA2B4]">
+                  BBW {regime ? `${regime.bbBandwidthPct.toFixed(2)}%` : '--'}
+                </span>
+              </div>
+              <div className="mt-0.5 font-sans text-[10.5px] text-slate-500 dark:text-[#7D8294] truncate">
+                {regime
+                  ? `+DI ${regime.plusDi.toFixed(1)} / -DI ${regime.minusDi.toFixed(1)}`
+                  : 'Evaluating Wilder ADX(14)...'}
+              </div>
+            </div>
+
+            {/* 2. BTC Macro Correlation Bias */}
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-slate-50/80 dark:bg-[#12141B] px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-sans text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#848899]">
+                  BTC Macro Guard
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[9.5px] font-bold uppercase ${
+                    btcBias?.bias === 'BULLISH'
+                      ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : btcBias?.bias === 'BEARISH'
+                        ? 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                        : 'border-slate-300 dark:border-white/[0.1] bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-[#9CA2B4]'
+                  }`}
+                >
+                  {btcBias?.bias === 'BULLISH' ? (
+                    <TrendingUp className="h-3 w-3" />
+                  ) : btcBias?.bias === 'BEARISH' ? (
+                    <TrendingDown className="h-3 w-3" />
+                  ) : (
+                    <Activity className="h-3 w-3" />
+                  )}
+                  {btcBias?.label ?? 'BTC Neutral'}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2 text-xs">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  {btcBias && btcBias.price > 0 ? `$${formatPrice(btcBias.price)}` : '--'}
+                </span>
+                {btcBias && btcBias.price > 0 && (
+                  <span
+                    className={`text-[11px] font-semibold ${
+                      btcBias.momentum15mPct >= 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    15m {formatSignedPct(btcBias.momentum15mPct, 2)}
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 font-sans text-[10.5px] text-slate-500 dark:text-[#7D8294] truncate">
+                {btcBias && btcBias.price > 0
+                  ? `${btcBias.price >= btcBias.ema50 ? 'Above' : 'Below'} EMA50 & ${
+                      btcBias.price >= btcBias.vwap ? 'Above' : 'Below'
+                    } VWAP`
+                  : 'Tracking BTCUSDT 15m/1h structure'}
+              </div>
+            </div>
+
+            {/* 3. Futures Funding Rate & Mark Price */}
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-slate-50/80 dark:bg-[#12141B] px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-sans text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#848899]">
+                  Futures Funding (8h)
+                </span>
+                <span className="rounded-md border border-purple-500/30 bg-purple-500/10 px-1.5 py-0.5 text-[9.5px] font-bold text-purple-700 dark:text-[#E5B3FF]">
+                  USD-M PERP
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2 text-xs">
+                <span
+                  className={`font-bold ${
+                    !derivatives || derivatives.isFallback
+                      ? 'text-slate-600 dark:text-[#9CA2B4]'
+                      : derivatives.fundingRatePct >= 0.05
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : derivatives.fundingRatePct <= -0.05
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-900 dark:text-white'
+                  }`}
+                >
+                  {derivatives
+                    ? `${derivatives.fundingRatePct >= 0 ? '+' : ''}${derivatives.fundingRatePct.toFixed(4)}%`
+                    : '--'}
+                </span>
+                {derivatives && derivatives.markPrice > 0 && (
+                  <span className="text-[11px] text-slate-500 dark:text-[#8B90A2]">
+                    Mark ${formatPrice(derivatives.markPrice)}
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 font-sans text-[10.5px] text-slate-500 dark:text-[#7D8294] truncate">
+                {derivatives?.isFallback
+                  ? 'Graceful fallback active'
+                  : 'Crowded >= +0.05% / <= -0.05%'}
+              </div>
+            </div>
+
+            {/* 4. Open Interest & Derivatives Bias */}
+            <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-slate-50/80 dark:bg-[#12141B] px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-sans text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-[#848899]">
+                  Open Interest &amp; Flow
+                </span>
+                {derivatives && (
+                  <span
+                    className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-bold uppercase ${getDerivativesBadgeClass(
+                      derivatives.classification
+                    )}`}
+                  >
+                    {derivatives.label}
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2 text-xs">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  {derivatives && derivatives.openInterestUsd > 0
+                    ? formatCompactUsd(derivatives.openInterestUsd)
+                    : '--'}
+                </span>
+                {derivatives && !derivatives.isFallback && (
+                  <>
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        derivatives.oiDelta15mPct >= 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      15m {formatSignedPct(derivatives.oiDelta15mPct, 2)}
+                    </span>
+                    <span className="text-[10.5px] text-slate-500 dark:text-[#848899]">
+                      1h {formatSignedPct(derivatives.oiDelta1hPct, 2)}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div className="mt-0.5 font-sans text-[10.5px] text-slate-500 dark:text-[#7D8294] truncate">
+                {derivatives ? derivatives.detail : 'Fetching Binance Futures OI...'}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Scope, Style & A+ Strict Filter Controls Bar */}
       <div className="glass-surface rounded-2xl border border-slate-200 dark:border-white/[0.06] p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div
@@ -247,7 +634,41 @@ export function FullTradeSignalsView({
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Strict A+ Setup Only Filter Toggle */}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={strictAPlusOnly}
+              data-testid="strict-aplus-toggle"
+              onClick={() => onToggleStrictAPlus(!strictAPlusOnly)}
+              className={`inline-flex min-h-[38px] items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                strictAPlusOnly
+                  ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-800 dark:text-emerald-200'
+                  : 'border-slate-200 dark:border-white/[0.1] bg-white dark:bg-white/[0.04] text-slate-700 dark:text-[#C8CDDC]'
+              }`}
+            >
+              <ShieldCheck
+                className={`h-3.5 w-3.5 ${
+                  strictAPlusOnly
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-400 dark:text-[#7D8294]'
+                }`}
+              />
+              <span>A+ Strict Filter</span>
+              <span
+                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                  strictAPlusOnly ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-white/20'
+                }`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                    strictAPlusOnly ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+
             {lastUpdatedAt && (
               <span className="hidden sm:inline font-mono text-[11px] text-slate-500 dark:text-[#7D8294] tabular-nums">
                 Scanned {formatTimeClock(lastUpdatedAt)}
@@ -273,32 +694,58 @@ export function FullTradeSignalsView({
           </div>
         </div>
 
-        <div
-          role="group"
-          aria-label="Filter by trade style"
-          className="flex flex-wrap items-center gap-1.5"
-        >
-          {(['ALL', 'SCALP', 'INTRADAY', 'BREAKOUT', 'SWING'] as StyleFilter[]).map((st) => {
-            const active = styleFilter === st;
-            return (
-              <button
-                key={st}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setStyleFilter(st)}
-                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                  active
-                    ? 'border-blue-500/50 bg-blue-500/15 dark:bg-[#4B7BFF]/20 text-blue-800 dark:text-white'
-                    : 'border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#14161E] text-slate-600 dark:text-[#8B90A2] hover:text-slate-900 dark:hover:text-white'
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="Filter by trade style"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {(['ALL', 'SCALP', 'INTRADAY', 'BREAKOUT', 'SWING'] as StyleFilter[]).map((st) => {
+              const active = styleFilter === st;
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setStyleFilter(st)}
+                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    active
+                      ? 'border-blue-500/50 bg-blue-500/15 dark:bg-[#4B7BFF]/20 text-blue-800 dark:text-white'
+                      : 'border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#14161E] text-slate-600 dark:text-[#8B90A2] hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <span>{st === 'ALL' ? 'All Styles' : st}</span>
+                  <span className="font-mono text-[10.5px] opacity-80 tabular-nums">
+                    {styleCounts[st]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+            <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-3 w-3" />
+              <span>{aPlusCounts.passed} A+ Ready</span>
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/[0.1] bg-slate-100 dark:bg-white/[0.04] px-2 py-0.5 text-slate-600 dark:text-[#9CA2B4]">
+              <Ban className="h-3 w-3" />
+              <span>{aPlusCounts.wait} WAIT Filtered</span>
+            </span>
+            {marketMode === 'spot' && btcBias && btcBias.price > 0 && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 font-semibold ${
+                  btcBias.bias === 'BULLISH'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : btcBias.bias === 'BEARISH'
+                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : 'border-slate-200 dark:border-white/[0.1] bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-[#9CA2B4]'
                 }`}
               >
-                <span>{st === 'ALL' ? 'All Styles' : st}</span>
-                <span className="font-mono text-[10.5px] opacity-80 tabular-nums">
-                  {styleCounts[st]}
-                </span>
-              </button>
-            );
-          })}
+                {btcBias.label} ({formatSignedPct(btcBias.momentum15mPct, 2)})
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
@@ -327,16 +774,19 @@ export function FullTradeSignalsView({
           {filteredSignals.map((sig) => {
             const isSpot = sig.marketMode === 'spot';
             const isBearishWarning = Boolean(sig.isBearishWarning);
+            const isBlockedAPlus = sig.aPlusStatus === 'BLOCKED';
+            const renderAsWaitCard = strictAPlusOnly && !isBearishWarning && isBlockedAPlus;
             const isLong = sig.direction === 'LONG';
             const styleMeta = getStyleMeta(sig.style);
             const livePx = priceLookup.get(sig.symbol) ?? sig.referencePrice;
             const distToEntryPct =
               livePx > 0 ? ((sig.entryPrice - livePx) / livePx) * 100 : 0;
-            const linkedTrade = isBearishWarning
-              ? undefined
-              : tradeBySignalId.get(sig.id) ??
-                tradeBySymbolStyle.get(`${sig.marketMode}:${sig.symbol}:${sig.style}`) ??
-                tradeBySymbolStyle.get(`${sig.symbol}:${sig.style}`);
+            const linkedTrade =
+              isBearishWarning || isBlockedAPlus
+                ? undefined
+                : tradeBySignalId.get(sig.id) ??
+                  tradeBySymbolStyle.get(`${sig.marketMode}:${sig.symbol}:${sig.style}`) ??
+                  tradeBySymbolStyle.get(`${sig.symbol}:${sig.style}`);
             const paperBadge = getPaperBadge(linkedTrade);
             const expiryText = formatCountdown(sig.expiresAt - nowTs);
 
@@ -395,11 +845,111 @@ export function FullTradeSignalsView({
                   <div className="rounded-xl border border-amber-500/25 bg-white dark:bg-[#141319] px-3.5 py-3 space-y-1.5 text-[11.5px] leading-snug text-slate-700 dark:text-[#D6DAE6]">
                     <p>{sig.reasoning[0]}</p>
                     <p className="text-amber-800 dark:text-amber-200/85">{sig.reasoning[1]}</p>
+                    <StrategyBlueprintCollapsible signal={sig} />
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <span className="text-[11px] text-slate-600 dark:text-[#8B90A2]">
                       Spot Short Selling is disabled. Switch to USD-M Futures for Short setups.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onViewOnChart(sig)}
+                      className="inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-white/[0.05] px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-white/[0.1] transition-colors whitespace-nowrap"
+                    >
+                      <CandlestickChart className="h-3.5 w-3.5" />
+                      <span>Inspect Chart</span>
+                    </button>
+                  </div>
+                </article>
+              );
+            }
+
+            if (renderAsWaitCard) {
+              return (
+                <article
+                  key={sig.id}
+                  data-testid="wait-signal-card"
+                  className="glass-surface rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#12141B] p-4 sm:p-5 flex flex-col justify-between gap-3.5"
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CoinIcon symbol={sig.symbol} size={24} />
+                        <span className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/[0.14] bg-slate-200/80 dark:bg-white/[0.07] px-2 py-0.5 font-mono text-[11px] font-bold text-slate-800 dark:text-[#E2E6F2]">
+                          <Ban className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                          NO A+ SETUP — WAIT
+                        </span>
+
+                        <h3 className="text-[15px] font-bold text-slate-900 dark:text-white tracking-tight">
+                          {sig.baseAsset}
+                          <span className="text-slate-500 dark:text-[#7D8294] font-normal">/USDT</span>
+                        </h3>
+
+                        <span
+                          className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${styleMeta.colorClass}`}
+                        >
+                          {styleMeta.label} · {sig.timeframeLabel}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
+                        <span className="font-bold text-slate-600 dark:text-[#9CA2B4]">
+                          {sig.confidencePct}%
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-[#7D8294]">
+                          {formatTimeClock(sig.createdAt)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center rounded-md border border-slate-300 dark:border-white/[0.1] bg-white dark:bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:text-[#9CA2B4]">
+                        AUTO-PAPER BLOCKED
+                      </span>
+                      {sig.btcAlignment && (
+                        <span
+                          className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold ${getBtcBadgeClass(
+                            sig.btcAlignment
+                          )}`}
+                        >
+                          {sig.btcAlignment.badgeLabel}
+                        </span>
+                      )}
+                      {sig.regime && (
+                        <span
+                          className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold ${getRegimeBadgeClass(
+                            sig.regime.regime
+                          )}`}
+                        >
+                          {sig.regime.label} · ADX {sig.regime.adx14.toFixed(1)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Exact Blocking Reasons */}
+                  <div className="rounded-xl border border-rose-500/20 bg-white dark:bg-[#0F1117] px-3.5 py-3 space-y-2">
+                    <div className="text-[10.5px] font-bold uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                      Blocked by Institutional A+ Gate
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(sig.aPlusBlockReasons ?? []).map((reason, idx) => (
+                        <span
+                          key={idx}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 font-mono text-[10.5px] font-semibold text-rose-700 dark:text-rose-200"
+                        >
+                          <ShieldAlert className="h-3 w-3 shrink-0" />
+                          <span>{reason}</span>
+                        </span>
+                      ))}
+                    </div>
+                    <StrategyBlueprintCollapsible signal={sig} />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-[#848899] tabular-nums">
+                      Candidate {isSpot ? 'BUY' : sig.direction} · Mkt ${formatPrice(livePx)}
                     </span>
                     <button
                       type="button"
@@ -471,14 +1021,77 @@ export function FullTradeSignalsView({
                     </div>
                   </div>
 
+                  {/* Status + Institutional Badges Row */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={onOpenPaperLab}
-                      className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold transition-opacity hover:opacity-85 ${paperBadge.className}`}
-                    >
-                      {paperBadge.label}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {sig.aPlusStatus === 'PASSED' ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" />
+                          A+ SETUP
+                        </span>
+                      ) : isBlockedAPlus ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-800 dark:text-amber-300">
+                          <AlertTriangle className="h-3 w-3" />
+                          NON-A+ (STRICT OFF)
+                        </span>
+                      ) : null}
+
+                      {sig.btcAlignment && (
+                        <span
+                          className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold ${getBtcBadgeClass(
+                            sig.btcAlignment
+                          )}`}
+                        >
+                          {sig.btcAlignment.badgeLabel}
+                        </span>
+                      )}
+
+                      {sig.regime && (
+                        <span
+                          className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold ${getRegimeBadgeClass(
+                            sig.regime.regime
+                          )}`}
+                        >
+                          ADX {sig.regime.adx14.toFixed(1)}
+                        </span>
+                      )}
+
+                      {brainState && (() => {
+                        const edge = scoreTradeSetup(
+                          {
+                            symbol: sig.symbol,
+                            style: sig.style,
+                            regime: sig.regime?.regime,
+                            btcAlignment: sig.btcAlignment?.badgeLabel,
+                            timestampMs: sig.createdAt,
+                          },
+                          brainState
+                        );
+                        const edgeColor =
+                          edge.confidenceScore >= 65
+                            ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : edge.confidenceScore < 42
+                              ? 'border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                              : 'border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-[#A5C0FF]';
+                        return (
+                          <span
+                            data-testid="algo-edge-badge"
+                            title={edge.reasons.join(' · ')}
+                            className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold ${edgeColor}`}
+                          >
+                            Algo Edge: {edge.confidenceScore}/100
+                          </span>
+                        );
+                      })()}
+
+                      <button
+                        type="button"
+                        onClick={onOpenPaperLab}
+                        className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold transition-opacity hover:opacity-85 ${paperBadge.className}`}
+                      >
+                        {paperBadge.label}
+                      </button>
+                    </div>
 
                     <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-500 dark:text-[#8B90A2] tabular-nums">
                       <Clock className="h-3 w-3 text-slate-400 dark:text-[#6E7488]" />
@@ -637,6 +1250,7 @@ export function FullTradeSignalsView({
                 <div className="rounded-xl border border-slate-200 dark:border-white/[0.05] bg-slate-50 dark:bg-[#12141B] px-3 py-2.5 space-y-1 text-[11.5px] leading-snug text-slate-700 dark:text-[#C8CDDC]">
                   <p>{sig.reasoning[0]}</p>
                   <p className="text-slate-500 dark:text-[#969CB0]">{sig.reasoning[1]}</p>
+                  <StrategyBlueprintCollapsible signal={sig} />
                   <TriggerAuditCollapsible snapshot={sig.triggerSnapshot} compact />
                 </div>
 

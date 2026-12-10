@@ -1,11 +1,17 @@
 import type {
   AggressorFlowState,
   BinanceOrderType,
+  BtcAlignmentInfo,
+  BtcMacroBias,
   CandleBar,
+  ConfluenceFactor,
   FullTradeSignal,
+  FuturesDerivativesSnapshot,
   MarketMode,
   MarketPair,
+  MarketRegimeInfo,
   OrderBookSnapshot,
+  StrategyBlueprint,
   TradeDirection,
   TradeStyle,
   TradeTriggerSnapshot,
@@ -13,6 +19,7 @@ import type {
   WhaleWall,
 } from '../types/market';
 import {
+  classifyMarketRegime,
   computeATRNullable,
   computeBollingerSeries,
   computeEMAValues,
@@ -21,6 +28,7 @@ import {
   computeVWAPSeries,
   computeVolumeSpikeRatio,
   detectSupportResistance,
+  evaluateTimeframeTrend,
   filterPersistedWhaleWalls,
 } from './technicalIndicators';
 import {
@@ -141,7 +149,8 @@ export function computeATR(candles: CandleBar[], period = 14): number {
 
 function roundToPrecision(price: number): number {
   if (!Number.isFinite(price) || price <= 0) return price;
-  const decimals = price >= 1000 ? 2 : price >= 10 ? 3 : price >= 1 ? 4 : price >= 0.01 ? 5 : 6;
+  const decimals =
+    price >= 1000 ? 2 : price >= 10 ? 3 : price >= 1 ? 4 : price >= 0.01 ? 5 : price >= 0.0001 ? 6 : 8;
   const factor = Math.pow(10, decimals);
   return Math.round(price * factor) / factor;
 }
@@ -1026,7 +1035,518 @@ export function generateSwingSignal(params: {
 }
 
 /**
- * Generates all 4 trade-style limit setups for the currently selected coin using live klines + book + CVD.
+ * Evaluates live BTCUSDT 15m/1h macro bias (Price vs EMA50 + VWAP + 15m momentum)
+ * to drive the Altcoin BTC Correlation Guard.
+ */
+export function evaluateBtcMacroBias(
+  candles15m: CandleBar[],
+  candles1h: CandleBar[],
+  now = Date.now()
+): BtcMacroBias {
+  const ref15 = candles15m.length >= 20 ? candles15m : candles1h;
+  const ref1h = candles1h.length >= 50 ? candles1h : ref15;
+
+  if (ref15.length < 5) {
+    return {
+      bias: 'NEUTRAL',
+      price: 0,
+      ema50: 0,
+      vwap: 0,
+      momentum15mPct: 0,
+      isDumping: false,
+      isPumping: false,
+      label: 'BTC Neutral',
+      detail: 'Awaiting BTCUSDT 15m/1h klines',
+      updatedAt: now,
+    };
+  }
+
+  const price = ref15[ref15.length - 1].close;
+  const closes1h = ref1h.map((c) => c.close);
+  const ema50 = computeEMAValues(closes1h, Math.min(50, closes1h.length)).at(-1) ?? price;
+  const vwap = computeVWAPSeries(ref15).at(-1)?.value ?? price;
+
+  const lookbackIdx = Math.max(0, ref15.length - 4);
+  const anchorClose = ref15[lookbackIdx].open > 0 ? ref15[lookbackIdx].open : ref15[lookbackIdx].close;
+  const momentum15mPct = anchorClose > 0 ? ((price - anchorClose) / anchorClose) * 100 : 0;
+
+  const belowEma50 = price < ema50;
+  const belowVwap = price < vwap;
+  const aboveEma50 = price > ema50;
+  const aboveVwap = price > vwap;
+
+  const isDumping = (belowEma50 && belowVwap && momentum15mPct <= -0.1) || momentum15mPct <= -0.75;
+  const isPumping = (aboveEma50 && aboveVwap && momentum15mPct >= 0.1) || momentum15mPct >= 0.75;
+
+  let bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+  if (isDumping || (belowEma50 && belowVwap)) {
+    bias = 'BEARISH';
+  } else if (isPumping || (aboveEma50 && aboveVwap)) {
+    bias = 'BULLISH';
+  }
+
+  const label =
+    bias === 'BULLISH' ? 'BTC Bullish' : bias === 'BEARISH' ? 'BTC Bearish' : 'BTC Neutral';
+  const detail = `BTC $${formatPrice(price)} (${aboveEma50 ? '>' : '<'} EMA50 $${formatPrice(
+    ema50
+  )}, ${aboveVwap ? '>' : '<'} VWAP $${formatPrice(vwap)} · 15m ${
+    momentum15mPct >= 0 ? '+' : ''
+  }${momentum15mPct.toFixed(2)}%)`;
+
+  return {
+    bias,
+    price,
+    ema50,
+    vwap,
+    momentum15mPct,
+    isDumping,
+    isPumping,
+    label,
+    detail,
+    updatedAt: now,
+  };
+}
+
+/**
+ * Applies the BTC Macro Correlation Guard for non-BTC altcoins.
+ * Blocks/penalizes altcoin LONG setups when BTC is dumping below EMA50 & VWAP (and vice versa for SHORT).
+ */
+export function evaluateBtcAlignment(
+  symbol: string,
+  direction: TradeDirection,
+  btcBias: BtcMacroBias | null | undefined
+): BtcAlignmentInfo {
+  if (symbol.toUpperCase() === 'BTCUSDT') {
+    return {
+      status: 'BTC_SELF',
+      btcBias: btcBias?.bias ?? 'NEUTRAL',
+      badgeLabel: 'BTC Benchmark',
+      scoreDelta: 0,
+      blocked: false,
+      detail: btcBias?.detail ?? 'Primary macro benchmark pair',
+    };
+  }
+
+  if (!btcBias || btcBias.price <= 0) {
+    return {
+      status: 'NEUTRAL',
+      btcBias: 'NEUTRAL',
+      badgeLabel: 'BTC Neutral',
+      scoreDelta: 0,
+      blocked: false,
+      detail: 'BTC macro correlation feed warming up',
+    };
+  }
+
+  if (direction === 'LONG') {
+    if (btcBias.isDumping || btcBias.bias === 'BEARISH') {
+      return {
+        status: 'HEADWIND',
+        btcBias: 'BEARISH',
+        badgeLabel: 'BTC Headwind',
+        scoreDelta: btcBias.isDumping ? -18 : -10,
+        blocked: true,
+        detail: `BTC trading below EMA50 & VWAP (${btcBias.momentum15mPct.toFixed(2)}% 15m) — Altcoin LONG blocked`,
+      };
+    }
+    if (btcBias.bias === 'BULLISH') {
+      return {
+        status: 'TAILWIND',
+        btcBias: 'BULLISH',
+        badgeLabel: 'BTC Tailwind',
+        scoreDelta: btcBias.isPumping ? 10 : 7,
+        blocked: false,
+        detail: `BTC bullish above EMA50 & VWAP (${btcBias.momentum15mPct >= 0 ? '+' : ''}${btcBias.momentum15mPct.toFixed(2)}% 15m)`,
+      };
+    }
+    return {
+      status: 'NEUTRAL',
+      btcBias: 'NEUTRAL',
+      badgeLabel: 'BTC Neutral',
+      scoreDelta: 0,
+      blocked: false,
+      detail: 'BTC consolidating near EMA50/VWAP — neutral macro backdrop',
+    };
+  }
+
+  // SHORT direction
+  if (btcBias.isPumping || btcBias.bias === 'BULLISH') {
+    return {
+      status: 'HEADWIND',
+      btcBias: 'BULLISH',
+      badgeLabel: 'BTC Headwind',
+      scoreDelta: btcBias.isPumping ? -18 : -10,
+      blocked: true,
+      detail: `BTC rallying above EMA50 & VWAP (+${btcBias.momentum15mPct.toFixed(2)}% 15m) — Altcoin SHORT blocked`,
+    };
+  }
+  if (btcBias.bias === 'BEARISH') {
+    return {
+      status: 'TAILWIND',
+      btcBias: 'BEARISH',
+      badgeLabel: 'BTC Tailwind',
+      scoreDelta: btcBias.isDumping ? 10 : 7,
+      blocked: false,
+      detail: `BTC bearish below EMA50 & VWAP (${btcBias.momentum15mPct.toFixed(2)}% 15m) — macro tailwind for shorts`,
+    };
+  }
+  return {
+    status: 'NEUTRAL',
+    btcBias: 'NEUTRAL',
+    badgeLabel: 'BTC Neutral',
+    scoreDelta: 0,
+    blocked: false,
+    detail: 'BTC consolidating near EMA50/VWAP — neutral macro backdrop',
+  };
+}
+
+/**
+ * Returns a transparent Strategy Blueprint explaining the exact rules for each trading style.
+ */
+export function buildStrategyBlueprint(
+  style: TradeStyle,
+  marketMode: MarketMode
+): StrategyBlueprint {
+  const modeNote =
+    marketMode === 'spot'
+      ? 'Spot 1x Long-Only (no short selling, no liquidation).'
+      : 'USD-M Futures with OI/Funding validation and SL protected >1.6x before Liq.';
+
+  switch (style) {
+    case 'SCALP':
+      return {
+        styleName: 'Micro-Liquidity Scalp',
+        timeframe: '5m Execution · 15m/1h Regime',
+        summary: `Front-runs persisted (>=10s) order-book liquidity walls with EMA 9/21 micro-trend and taker CVD confirmation. ${modeNote}`,
+        rules: [
+          'EMA 9 / EMA 21 directional alignment on 5m candles',
+          'Top-20 Order Book bid/ask imbalance & persisted Whale Wall (>=10s anti-spoof)',
+          'Non-choppy ADX(14) >= 20 and >= 1.2x 20-bar volume participation',
+          'HTF (1h/4h) trend alignment & BTC Macro Correlation check (altcoins)',
+        ],
+      };
+    case 'INTRADAY':
+      return {
+        styleName: 'VWAP & EMA Pullback Intraday',
+        timeframe: '15m / 1h Structure · 4h Filter',
+        summary: `Stages scaled limit entries at EMA 21/50 + VWAP pullback clusters with RSI(14) and MACD momentum alignment. ${modeNote}`,
+        rules: [
+          'EMA 21 vs EMA 50 directional stack + VWAP reclaim/rejection',
+          'MACD(12,26,9) histogram & Wilder RSI(14) momentum confirmation',
+          'Auto-blocked during Ranging Chop (ADX < 20) or counter-trend vs ADX >= 30',
+          'A+ Gate: Confluence >= 75%, Volume >= 1.2x avg, HTF & BTC aligned',
+        ],
+      };
+    case 'BREAKOUT':
+      return {
+        styleName: 'Bollinger Squeeze Breakout Retest',
+        timeframe: '15m Expansion · 1h Regime',
+        summary: `Targets volatility squeeze releases confirmed by volume surges and aggressive taker CVD flow, entering on breakout pivot retest. ${modeNote}`,
+        rules: [
+          'Bollinger(20, 2) bandwidth compression or directional expansion',
+          'Volume surge >= 1.2x 20-bar average + aligned taker CVD flow',
+          'Auto-blocked in Ranging Chop (ADX < 20) to eliminate fakeouts',
+          'BTC Macro Correlation check & HTF bias validation',
+        ],
+      };
+    case 'SWING':
+      return {
+        styleName: 'Macro Swing Pivot Continuation',
+        timeframe: '4h / 1D Structure',
+        summary: `Aligns with 4h EMA 50/200 macro structure, swing pivot support/resistance, and RSI(14) divergence with wide ATR invalidation. ${modeNote}`,
+        rules: [
+          '4h EMA 50 / EMA 200 macro trend structure & RSI divergence scan',
+          'Major 4h pivot zone entry with 1.75x ATR stop protection',
+          'Auto-blocked during Ranging Chop (ADX < 20) or counter-trend vs strong trend (ADX >= 30)',
+          'A+ Gate: Confluence >= 75%, Volume >= 1.2x avg, BTC Macro alignment',
+        ],
+      };
+  }
+}
+
+/**
+ * Applies the Institutional A+ Accuracy Engine to a generated FullTradeSignal:
+ * - Wilder ADX(14) + Bollinger Bandwidth Market Regime Detector
+ * - Auto-blocks Breakout & Trend-Following signals in RANGING_CHOP (ADX < 20)
+ * - Auto-blocks counter-trend signals in strong trends (ADX >= 30)
+ * - BTC Macro Correlation Guard (Altcoins)
+ * - Binance USD-M Futures OI + Funding Rate intelligence (strictly Futures only)
+ * - Strict A+ Gate (Confluence >= 75%, HTF aligned, Volume >= 1.2x avg, non-choppy ADX, no BTC block)
+ */
+export function applyInstitutionalAPlusGate(params: {
+  signal: FullTradeSignal;
+  candles5m: CandleBar[];
+  candles15m: CandleBar[];
+  candles1h: CandleBar[];
+  candles4h: CandleBar[];
+  btcBias?: BtcMacroBias | null;
+  derivatives?: FuturesDerivativesSnapshot | null;
+}): FullTradeSignal {
+  const { signal, candles5m, candles15m, candles1h, candles4h, btcBias = null } = params;
+  // Strict Spot Isolation: NEVER attach Futures derivatives to Spot signals
+  const derivatives = signal.marketMode === 'futures' ? (params.derivatives ?? null) : null;
+  const blueprint = buildStrategyBlueprint(signal.style, signal.marketMode);
+
+  if (signal.isBearishWarning) {
+    const regimeCandles = candles1h.length >= 30 ? candles1h : candles15m;
+    const regime = regimeCandles.length >= 20 ? classifyMarketRegime(regimeCandles) : undefined;
+    return {
+      ...signal,
+      regime,
+      derivatives: null,
+      strategyBlueprint: blueprint,
+      aPlusStatus: 'BLOCKED',
+      aPlusBlockReasons: ['Spot Bearish Warning — Short Selling Disabled'],
+      isWaitCard: false,
+    };
+  }
+
+  const regimeCandles =
+    signal.style === 'SWING'
+      ? candles4h.length >= 30
+        ? candles4h
+        : candles1h
+      : signal.style === 'INTRADAY'
+        ? candles1h.length >= 30
+          ? candles1h
+          : candles15m
+        : candles15m.length >= 30
+          ? candles15m
+          : candles1h;
+
+  const volCandles =
+    signal.style === 'SCALP'
+      ? candles5m
+      : signal.style === 'SWING'
+        ? candles4h
+        : signal.style === 'INTRADAY'
+          ? candles1h.length >= 25
+            ? candles1h
+            : candles15m
+          : candles15m;
+
+  const regime: MarketRegimeInfo = classifyMarketRegime(regimeCandles);
+  const volumeRatio = computeVolumeSpikeRatio(volCandles, 20);
+  const htf1h = evaluateTimeframeTrend('1h', candles1h);
+  const htf4h = evaluateTimeframeTrend('4h', candles4h);
+
+  const expectedBias = signal.direction === 'LONG' ? 'bullish' : 'bearish';
+  const oppositeBias = signal.direction === 'LONG' ? 'bearish' : 'bullish';
+
+  const htfAligned =
+    signal.style === 'SWING'
+      ? htf4h.bias === expectedBias
+      : htf1h.bias === expectedBias ||
+        (htf1h.bias !== oppositeBias && htf4h.bias === expectedBias);
+
+  const btcAlignment = evaluateBtcAlignment(signal.symbol, signal.direction, btcBias);
+
+  const blockReasons: string[] = [];
+  const factors: ConfluenceFactor[] = [];
+
+  // 1. Base technical setup score
+  factors.push({
+    id: 'base-setup',
+    label: `${signal.style} Technical Setup`,
+    value: `${signal.confidencePct}% base`,
+    scoreDelta: 0,
+    status: signal.confidencePct >= 70 ? 'PASS' : 'WARN',
+    detail: signal.reasoning[0],
+  });
+
+  // 2. Market Regime (ADX 14 + BB Bandwidth)
+  let regimeDelta = 0;
+  let regimeStatus: ConfluenceFactor['status'] = 'PASS';
+  const isTrendOrBreakout =
+    signal.style === 'BREAKOUT' || signal.style === 'INTRADAY' || signal.style === 'SWING';
+  const isCounterTrendStrong =
+    regime.adx14 >= 30 &&
+    ((regime.regime === 'TRENDING_UP' && signal.direction === 'SHORT') ||
+      (regime.regime === 'TRENDING_DOWN' && signal.direction === 'LONG'));
+
+  if (regime.regime === 'RANGING_CHOP' || regime.adx14 < 20) {
+    regimeDelta = -12;
+    regimeStatus = 'BLOCK';
+    blockReasons.push(
+      `ADX ${regime.adx14.toFixed(1)} (Choppy${isTrendOrBreakout ? ` — ${signal.style} blocked` : ''})`
+    );
+  } else if (isCounterTrendStrong) {
+    regimeDelta = -16;
+    regimeStatus = 'BLOCK';
+    blockReasons.push(
+      `Counter-trend vs ${regime.label} (ADX ${regime.adx14.toFixed(1)})`
+    );
+  } else if (
+    (regime.regime === 'TRENDING_UP' && signal.direction === 'LONG') ||
+    (regime.regime === 'TRENDING_DOWN' && signal.direction === 'SHORT')
+  ) {
+    regimeDelta = regime.adx14 >= 28 ? 8 : 5;
+    regimeStatus = 'PASS';
+  } else if (regime.regime === 'VOLATILITY_SQUEEZE') {
+    regimeDelta = signal.style === 'BREAKOUT' ? 6 : 2;
+    regimeStatus = 'PASS';
+  } else {
+    regimeStatus = 'WARN';
+  }
+
+  factors.push({
+    id: 'market-regime',
+    label: 'Market Regime (ADX 14)',
+    value: `${regime.label} · ADX ${regime.adx14.toFixed(1)}`,
+    scoreDelta: regimeDelta,
+    status: regimeStatus,
+    detail: regime.detail,
+  });
+
+  // 3. Higher-Timeframe Alignment
+  let htfDelta = 0;
+  if (htfAligned) {
+    htfDelta = htf1h.bias === expectedBias && htf4h.bias === expectedBias ? 8 : 4;
+  } else {
+    htfDelta = -10;
+    blockReasons.push(
+      `HTF Misaligned (1h ${htf1h.bias.toUpperCase()} / 4h ${htf4h.bias.toUpperCase()})`
+    );
+  }
+  factors.push({
+    id: 'htf-alignment',
+    label: 'HTF Structure (1h / 4h)',
+    value: `1h ${htf1h.bias.toUpperCase()} · 4h ${htf4h.bias.toUpperCase()}`,
+    scoreDelta: htfDelta,
+    status: htfAligned ? 'PASS' : 'BLOCK',
+    detail: htfAligned
+      ? `Higher-timeframe EMA/MACD stack confirms ${signal.direction} bias`
+      : `Higher timeframe does not confirm ${signal.direction} setup`,
+  });
+
+  // 4. Volume Participation (>= 1.2x 20-bar avg)
+  let volDelta = 0;
+  const volPassed = volumeRatio >= 1.2;
+  if (volumeRatio >= 2.0) volDelta = 7;
+  else if (volumeRatio >= 1.2) volDelta = 4;
+  else {
+    volDelta = -8;
+    blockReasons.push(`Volume ${volumeRatio.toFixed(1)}x avg (< 1.2x)`);
+  }
+  factors.push({
+    id: 'volume-ratio',
+    label: '20-Bar Volume Surge',
+    value: `${volumeRatio.toFixed(2)}x avg`,
+    scoreDelta: volDelta,
+    status: volPassed ? 'PASS' : 'BLOCK',
+    detail: volPassed
+      ? `Institutional participation above 1.2x 20-bar average`
+      : `Thin participation (${volumeRatio.toFixed(2)}x) — elevated fakeout risk`,
+  });
+
+  // 5. BTC Macro Correlation Guard
+  if (btcAlignment.blocked) {
+    blockReasons.push(
+      `BTC ${btcAlignment.btcBias === 'BEARISH' ? 'Bearish' : 'Bullish'} Headwind`
+    );
+  }
+  factors.push({
+    id: 'btc-correlation',
+    label: 'BTC Macro Correlation',
+    value: btcAlignment.badgeLabel,
+    scoreDelta: btcAlignment.scoreDelta,
+    status: btcAlignment.blocked
+      ? 'BLOCK'
+      : btcAlignment.status === 'TAILWIND'
+        ? 'PASS'
+        : 'NEUTRAL',
+    detail: btcAlignment.detail,
+  });
+
+  // 6. Futures OI + Funding Intelligence (strictly Futures only)
+  let derivDelta = 0;
+  if (signal.marketMode === 'futures' && derivatives) {
+    let derivStatus: ConfluenceFactor['status'] = 'NEUTRAL';
+    if (!derivatives.isFallback) {
+      if (derivatives.classification === 'STRONG_TREND') {
+        derivDelta = 7;
+        derivStatus = 'PASS';
+      } else if (derivatives.classification === 'SHORT_SQUEEZE_WEAK') {
+        derivDelta = -7;
+        derivStatus = 'WARN';
+      } else if (
+        (derivatives.classification === 'CROWDED_LONGS' && signal.direction === 'LONG') ||
+        (derivatives.classification === 'CROWDED_SHORTS' && signal.direction === 'SHORT')
+      ) {
+        derivDelta = -10;
+        derivStatus = 'WARN';
+      } else if (
+        (derivatives.classification === 'CROWDED_SHORTS' && signal.direction === 'LONG') ||
+        (derivatives.classification === 'CROWDED_LONGS' && signal.direction === 'SHORT')
+      ) {
+        derivDelta = 5;
+        derivStatus = 'PASS';
+      }
+    }
+    factors.push({
+      id: 'futures-derivatives',
+      label: 'Futures OI & Funding',
+      value: derivatives.isFallback
+        ? 'Neutral Fallback'
+        : `${derivatives.label} (${derivatives.fundingRatePct >= 0 ? '+' : ''}${derivatives.fundingRatePct.toFixed(3)}%)`,
+      scoreDelta: derivDelta,
+      status: derivStatus,
+      detail: derivatives.detail,
+    });
+  }
+
+  const adjustedConfidence = Math.max(
+    35,
+    Math.min(
+      96,
+      Math.round(
+        signal.confidencePct +
+          regimeDelta +
+          htfDelta +
+          volDelta +
+          btcAlignment.scoreDelta +
+          derivDelta
+      )
+    )
+  );
+
+  if (adjustedConfidence < 75) {
+    blockReasons.push(`Confluence ${adjustedConfidence}% (< 75% A+ min)`);
+  }
+
+  const aPlusStatus: 'PASSED' | 'BLOCKED' = blockReasons.length === 0 ? 'PASSED' : 'BLOCKED';
+  const isWaitCard = aPlusStatus === 'BLOCKED';
+
+  const updatedSnapshot: TradeTriggerSnapshot | undefined = signal.triggerSnapshot
+    ? {
+        ...signal.triggerSnapshot,
+        indicators: {
+          ...signal.triggerSnapshot.indicators,
+          adx14: regime.adx14,
+        },
+      }
+    : undefined;
+
+  return {
+    ...signal,
+    confidencePct: adjustedConfidence,
+    triggerSnapshot: updatedSnapshot,
+    regime,
+    btcAlignment,
+    derivatives,
+    volumeRatio,
+    htfAligned,
+    aPlusStatus,
+    aPlusBlockReasons: blockReasons,
+    isWaitCard,
+    confluenceBreakdown: factors,
+    strategyBlueprint: blueprint,
+  };
+}
+
+/**
+ * Generates all 4 trade-style limit setups for the currently selected coin using live klines + book + CVD,
+ * enriched with the Institutional A+ Accuracy Engine (ADX Regime, BTC Correlation Guard, Futures OI/Funding).
  */
 export function generateCoinTradeSignals(params: {
   symbol: string;
@@ -1039,6 +1559,8 @@ export function generateCoinTradeSignals(params: {
   aggressorFlow: AggressorFlowState | null;
   livePrice: number;
   now?: number;
+  btcBias?: BtcMacroBias | null;
+  derivatives?: FuturesDerivativesSnapshot | null;
 }): FullTradeSignal[] {
   const now = params.now ?? Date.now();
   const list: Array<FullTradeSignal | null> = [
@@ -1081,7 +1603,24 @@ export function generateCoinTradeSignals(params: {
 
   return list
     .filter((s): s is FullTradeSignal => s !== null)
-    .sort((a, b) => b.confidencePct - a.confidencePct);
+    .map((sig) =>
+      applyInstitutionalAPlusGate({
+        signal: sig,
+        candles5m: params.candles5m,
+        candles15m: params.candles15m,
+        candles1h: params.candles1h,
+        candles4h: params.candles4h,
+        btcBias: params.btcBias ?? null,
+        derivatives: params.marketMode === 'futures' ? (params.derivatives ?? null) : null,
+      })
+    )
+    .sort((a, b) => {
+      // Sort Passed A+ signals ahead of blocked WAIT cards, then by confidence
+      const aPass = a.aPlusStatus === 'PASSED' ? 1 : 0;
+      const bPass = b.aPlusStatus === 'PASSED' ? 1 : 0;
+      if (aPass !== bPass) return bPass - aPass;
+      return b.confidencePct - a.confidencePct;
+    });
 }
 
 /**
@@ -1093,7 +1632,8 @@ export function generateMarketWideSignals(
   pairs: MarketPair[],
   marketMode: MarketMode,
   selectedSymbol: string,
-  now = Date.now()
+  now = Date.now(),
+  btcBias: BtcMacroBias | null = null
 ): FullTradeSignal[] {
   if (pairs.length === 0) return [];
 
@@ -1200,10 +1740,76 @@ export function generateMarketWideSignals(
     const tp2 = entryPrice + dirSign * riskDist * tpMults[1];
     const tp3 = entryPrice + dirSign * riskDist * tpMults[2];
 
-    const confidencePct =
+    const btcAlignment = evaluateBtcAlignment(pair.symbol, direction, btcBias);
+    const htfAligned = direction === 'LONG' ? pair.change24hPct >= 0 : pair.change24hPct <= 0;
+    const volRatio = pair.volumeSurgeRatio;
+
+    const baseConf =
       62 +
       Math.min(16, Math.abs(pair.bidPressurePct - 50) * 0.65) +
       Math.min(12, Math.abs(pair.change24hPct) * 1.1);
+    const htfDelta = htfAligned ? 5 : -8;
+    const volDelta = volRatio >= 1.2 ? 4 : -6;
+    const confidencePct = Math.max(
+      40,
+      Math.min(96, Math.round(baseConf + htfDelta + volDelta + btcAlignment.scoreDelta))
+    );
+
+    const blockReasons: string[] = [];
+    if (!htfAligned) {
+      blockReasons.push(`24h Trend Misaligned (${pair.change24hPct >= 0 ? '+' : ''}${pair.change24hPct.toFixed(1)}%)`);
+    }
+    if (volRatio < 1.2) {
+      blockReasons.push(`Volume ${volRatio.toFixed(1)}x avg (< 1.2x)`);
+    }
+    if (btcAlignment.blocked) {
+      blockReasons.push(`BTC ${btcAlignment.btcBias === 'BEARISH' ? 'Bearish' : 'Bullish'} Headwind`);
+    }
+    if (confidencePct < 75) {
+      blockReasons.push(`Confluence ${confidencePct}% (< 75% A+ min)`);
+    }
+
+    const aPlusStatus: 'PASSED' | 'BLOCKED' = blockReasons.length === 0 ? 'PASSED' : 'BLOCKED';
+    const confluenceBreakdown: ConfluenceFactor[] = [
+      {
+        id: 'mw-book-flow',
+        label: 'Order Book & Velocity',
+        value: `${pair.bidPressurePct.toFixed(0)}% Bid · ${pair.change1mPct >= 0 ? '+' : ''}${pair.change1mPct.toFixed(2)}% 1m`,
+        scoreDelta: Math.round(baseConf - 62),
+        status: baseConf >= 72 ? 'PASS' : 'WARN',
+        detail: reasoning[0],
+      },
+      {
+        id: 'mw-trend',
+        label: '24h Directional Alignment',
+        value: `${pair.change24hPct >= 0 ? '+' : ''}${pair.change24hPct.toFixed(2)}%`,
+        scoreDelta: htfDelta,
+        status: htfAligned ? 'PASS' : 'BLOCK',
+        detail: htfAligned
+          ? `Intraday direction aligns with 24h momentum`
+          : `Counter to 24h directional flow`,
+      },
+      {
+        id: 'mw-volume',
+        label: 'Volume Surge Ratio',
+        value: `${volRatio.toFixed(2)}x avg`,
+        scoreDelta: volDelta,
+        status: volRatio >= 1.2 ? 'PASS' : 'BLOCK',
+        detail: volRatio >= 1.2 ? 'Above 1.2x institutional threshold' : 'Sub-1.2x participation',
+      },
+      {
+        id: 'mw-btc',
+        label: 'BTC Macro Correlation',
+        value: btcAlignment.badgeLabel,
+        scoreDelta: btcAlignment.scoreDelta,
+        status: btcAlignment.blocked
+          ? 'BLOCK'
+          : btcAlignment.status === 'TAILWIND'
+            ? 'PASS'
+            : 'NEUTRAL',
+        detail: btcAlignment.detail,
+      },
+    ];
 
     const sig = buildSignalObject({
       symbol: pair.symbol,
@@ -1247,15 +1853,33 @@ export function generateMarketWideSignals(
             actualDisplay: `24h: ${pair.change24hPct >= 0 ? '+' : ''}${pair.change24hPct.toFixed(2)}%`,
             comparator: '>=',
             thresholdDisplay: '$8M Vol',
-            passed: true,
-            summary: `vol_surge: ${pair.volumeSurgeRatio.toFixed(2)}x · 24h_vol: ${formatCompactUsd(pair.quoteVolume24h)} [PASS]`,
+            passed: volRatio >= 1.2,
+            summary: `vol_surge: ${pair.volumeSurgeRatio.toFixed(2)}x · 24h_vol: ${formatCompactUsd(pair.quoteVolume24h)} [${volRatio >= 1.2 ? 'PASS' : 'LOW VOL'}]`,
           },
         ],
       },
     });
 
-    if (sig) out.push(sig);
+    if (sig) {
+      out.push({
+        ...sig,
+        confidencePct,
+        btcAlignment,
+        volumeRatio: volRatio,
+        htfAligned,
+        aPlusStatus,
+        aPlusBlockReasons: blockReasons,
+        isWaitCard: aPlusStatus === 'BLOCKED',
+        confluenceBreakdown,
+        strategyBlueprint: buildStrategyBlueprint(style, marketMode),
+      });
+    }
   }
 
-  return out.sort((a, b) => b.confidencePct - a.confidencePct);
+  return out.sort((a, b) => {
+    const aPass = a.aPlusStatus === 'PASSED' ? 1 : 0;
+    const bPass = b.aPlusStatus === 'PASSED' ? 1 : 0;
+    if (aPass !== bPass) return bPass - aPass;
+    return b.confidencePct - a.confidencePct;
+  });
 }

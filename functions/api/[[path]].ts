@@ -3,7 +3,9 @@ import {
   buildClearSessionCookie,
   buildSessionCookie,
   decryptBinanceCredentials,
+  decryptSecretValue,
   encryptBinanceCredentials,
+  encryptSecretValue,
   hashPasswordPbkdf2,
   maskApiKey,
   readCookie,
@@ -14,6 +16,17 @@ import {
   verifySessionJwt,
   type JwtSessionPayload,
 } from '../_lib/crypto';
+import {
+  buildPreTradeVetoCacheKey,
+  callGeminiGenerateContent,
+  clampAutoOptimizeInterval,
+  clampHourlyCallLimit,
+  discoverLiveGeminiModels,
+  getCachedVetoResponse,
+  normalizeGeminiModel,
+  setCachedVetoResponse,
+} from '../_lib/aiAgent';
+import { isValidGeminiTextModelId } from '../../src/constants/geminiModels';
 
 function jsonResponse(
   data: unknown,
@@ -30,11 +43,13 @@ function jsonResponse(
   });
 }
 
-function getSecrets(env: Env): { jwtSecret: string; masterKey: string } {
-  return {
-    jwtSecret: env.JWT_SECRET || 'depthflow-dev-jwt-secret-change-in-production-32b',
-    masterKey: env.ENCRYPTION_MASTER_KEY || 'depthflow-dev-master-key-change-in-production-32b',
-  };
+function getSecrets(env: Env): { jwtSecret: string; masterKey: string } | null {
+  const jwtSecret = env.JWT_SECRET?.trim();
+  const masterKey = env.ENCRYPTION_MASTER_KEY?.trim();
+  if (!jwtSecret || jwtSecret.length < 16 || !masterKey || masterKey.length < 16) {
+    return null;
+  }
+  return { jwtSecret, masterKey };
 }
 
 async function getAuthenticatedUser(
@@ -43,8 +58,9 @@ async function getAuthenticatedUser(
 ): Promise<JwtSessionPayload | null> {
   const token = readCookie(request.headers.get('Cookie'), SESSION_COOKIE_NAME);
   if (!token) return null;
-  const { jwtSecret } = getSecrets(env);
-  return verifySessionJwt(token, jwtSecret);
+  const secrets = getSecrets(env);
+  if (!secrets) return null;
+  return verifySessionJwt(token, secrets.jwtSecret);
 }
 
 function resolveBinanceBaseUrl(
@@ -168,6 +184,115 @@ async function ensureSchemaBootstrapped(db: D1Database): Promise<void> {
       )`
     )
     .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS user_ai_config (
+        user_id TEXT PRIMARY KEY,
+        gemini_api_key_enc TEXT,
+        gemini_api_key_iv TEXT,
+        model TEXT NOT NULL DEFAULT 'gemini-3.8-flash',
+        enabled INTEGER NOT NULL DEFAULT 0,
+        pre_trade_veto INTEGER NOT NULL DEFAULT 0,
+        auto_optimize_interval INTEGER NOT NULL DEFAULT 10,
+        hourly_call_limit INTEGER NOT NULL DEFAULT 0,
+        auto_diagnose_losses INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      )`
+    )
+    .run();
+  await db
+    .prepare('ALTER TABLE user_ai_config ADD COLUMN auto_diagnose_losses INTEGER DEFAULT 1')
+    .run()
+    .catch(() => null);
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS ai_agent_logs (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        symbol TEXT,
+        decision TEXT,
+        summary TEXT,
+        payload_json TEXT,
+        created_at INTEGER NOT NULL
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_ai_agent_logs_user_created ON ai_agent_logs(user_id, created_at DESC)`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS ai_learned_lessons (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        source_trade_id TEXT,
+        symbol TEXT,
+        market_mode TEXT,
+        category TEXT,
+        lesson_text TEXT NOT NULL,
+        root_cause TEXT,
+        confidence REAL NOT NULL DEFAULT 0.6,
+        times_validated INTEGER NOT NULL DEFAULT 1,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_ai_learned_lessons_user_active ON ai_learned_lessons(user_id, active, pinned DESC, confidence DESC, updated_at DESC)`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS ai_brain_state (
+        user_id TEXT PRIMARY KEY,
+        weights_json TEXT NOT NULL,
+        total_trades_learned INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      )`
+    )
+    .run();
+}
+
+const rateLimitBuckets = new Map<string, number[]>();
+
+function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const hits = (rateLimitBuckets.get(key) ?? []).filter((t) => now - t < windowMs);
+  if (hits.length >= maxRequests) {
+    rateLimitBuckets.set(key, hits);
+    return false;
+  }
+  hits.push(now);
+  rateLimitBuckets.set(key, hits);
+  return true;
+}
+
+function verifyCsrfOrigin(request: Request, requestUrl: URL): boolean {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  const origin = request.headers.get('Origin');
+  if (origin) {
+    try {
+      return new URL(origin).origin === requestUrl.origin;
+    } catch {
+      return false;
+    }
+  }
+  const secFetchSite = request.headers.get('Sec-Fetch-Site');
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false;
+  }
+  return true;
 }
 
 export const onRequest = async (context: EventContext): Promise<Response> => {
@@ -175,6 +300,13 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
   const url = new URL(request.url);
   const route = url.pathname.replace(/^\/api\/?/, '').replace(/\/+$/, '');
   const method = request.method.toUpperCase();
+
+  if (!verifyCsrfOrigin(request, url)) {
+    return jsonResponse(
+      { ok: false, error: 'CSRF origin verification failed.' },
+      403
+    );
+  }
 
   if (route === 'health' && method === 'GET') {
     return jsonResponse({
@@ -197,12 +329,31 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
   }
 
   await ensureSchemaBootstrapped(db);
-  const { jwtSecret, masterKey } = getSecrets(env);
+  const secrets = getSecrets(env);
+  if (!secrets) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'SERVER_MISCONFIGURED',
+        error: 'Server cryptographic secrets (JWT_SECRET and ENCRYPTION_MASTER_KEY) are not configured.',
+      },
+      503
+    );
+  }
+  const { jwtSecret, masterKey } = secrets;
 
   // =========================================================================
   // AUTHENTICATION ROUTES
   // =========================================================================
   if (route === 'auth/register' && method === 'POST') {
+    const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+    if (!checkRateLimit(`register:${clientIp}`, 10, 60_000)) {
+      return jsonResponse(
+        { ok: false, error: 'Too Many Requests. Please wait a minute before registering.' },
+        429,
+        { 'Retry-After': '60' }
+      );
+    }
     const body = (await request.json().catch(() => ({}))) as {
       email?: string;
       password?: string;
@@ -263,6 +414,14 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
   }
 
   if (route === 'auth/login' && method === 'POST') {
+    const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+    if (!checkRateLimit(`login:${clientIp}`, 15, 60_000)) {
+      return jsonResponse(
+        { ok: false, error: 'Too Many Requests. Please wait before retrying login.' },
+        429,
+        { 'Retry-After': '60' }
+      );
+    }
     const body = (await request.json().catch(() => ({}))) as {
       email?: string;
       password?: string;
@@ -766,6 +925,13 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
   }
 
   if (route === 'binance/execute' && method === 'POST') {
+    if (!checkRateLimit(`execute:${session.sub}`, 20, 60_000)) {
+      return jsonResponse(
+        { ok: false, error: 'Too Many Requests. Execution rate limit exceeded.' },
+        429,
+        { 'Retry-After': '60' }
+      );
+    }
     const keyRow = await db
       .prepare(
         'SELECT binance_api_key_enc, binance_api_secret_enc, iv, is_testnet FROM user_api_keys WHERE user_id = ?'
@@ -814,15 +980,22 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
 
     // BINANCE MIN_NOTIONAL GUARD ($10 Spot / $5 USD-M Futures) + Partial TP Leg Check
     const minNotionalUsd = marketMode === 'spot' ? 10 : 5;
+    const rawQty = Number(body.quantity) || 0;
     const estPrice = Math.max(0, Number(body.price) || Number(body.stopPrice) || 0);
-    const estNotionalUsd =
-      Number(body.quoteOrderUsd) > 0
-        ? Number(body.quoteOrderUsd)
-        : estPrice > 0 && Number(body.quantity) > 0
-          ? estPrice * Number(body.quantity)
+    const useQuoteOrderQty =
+      marketMode === 'spot' &&
+      orderType === 'MARKET' &&
+      direction === 'LONG' &&
+      Number(body.quoteOrderUsd) > 0;
+    const estNotionalUsd = useQuoteOrderQty
+      ? Number(body.quoteOrderUsd)
+      : estPrice > 0 && rawQty > 0
+        ? estPrice * rawQty
+        : Number(body.quoteOrderUsd) > 0 && orderType === 'MARKET'
+          ? Number(body.quoteOrderUsd)
           : 0;
 
-    if (estNotionalUsd > 0 && estNotionalUsd + 1e-6 < minNotionalUsd) {
+    if (estNotionalUsd <= 0 || estNotionalUsd + 1e-6 < minNotionalUsd) {
       return jsonResponse(
         {
           ok: false,
@@ -857,7 +1030,7 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
     }
 
     // STRICT SPOT ISOLATION RULE: Never permit Short orders on Spot
-    if (marketMode === 'spot' && direction === 'SHORT' && orderType !== 'MARKET' && orderType !== 'LIMIT') {
+    if (marketMode === 'spot' && direction === 'SHORT') {
       return jsonResponse(
         { ok: false, error: 'Spot short selling / margin borrowing is strictly disabled.' },
         400
@@ -877,7 +1050,6 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
     const closeSide = side === 'BUY' ? 'SELL' : 'BUY';
 
     // Format quantity cleanly to avoid LOT_SIZE precision errors on standard pairs
-    const rawQty = Number(body.quantity) || 0;
     const formattedQty =
       rawQty >= 100
         ? Math.floor(rawQty).toString()
@@ -1084,6 +1256,759 @@ export const onRequest = async (context: EventContext): Promise<Response> => {
       slOrderId,
       tpOrderId,
     });
+  }
+
+  // =========================================================================
+  // GEMINI AI QUANT AGENT VAULT & QUOTA-SAFE PROXY (/api/ai/*)
+  // =========================================================================
+  if (route === 'ai/config' && method === 'GET') {
+    const row = await db
+      .prepare(
+        `SELECT gemini_api_key_enc, gemini_api_key_iv, model, enabled, pre_trade_veto, auto_optimize_interval, hourly_call_limit, auto_diagnose_losses
+         FROM user_ai_config WHERE user_id = ?`
+      )
+      .bind(session.sub)
+      .first<{
+        gemini_api_key_enc: string | null;
+        gemini_api_key_iv: string | null;
+        model: string;
+        enabled: number;
+        pre_trade_veto: number;
+        auto_optimize_interval: number;
+        hourly_call_limit: number;
+        auto_diagnose_losses: number | null;
+      }>();
+
+    let hasKey = false;
+    let maskedKey: string | null = null;
+    if (row?.gemini_api_key_enc && row?.gemini_api_key_iv) {
+      try {
+        const plain = await decryptSecretValue(
+          row.gemini_api_key_enc,
+          row.gemini_api_key_iv,
+          masterKey
+        );
+        hasKey = Boolean(plain);
+        maskedKey = plain ? maskApiKey(plain) : null;
+      } catch {
+        hasKey = false;
+        maskedKey = null;
+      }
+    }
+
+    const oneHourAgo = Date.now() - 3_600_000;
+    const countRow = await db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM ai_agent_logs WHERE user_id = ? AND created_at >= ?'
+      )
+      .bind(session.sub, oneHourAgo)
+      .first<{ cnt: number }>();
+
+    return jsonResponse({
+      ok: true,
+      hasKey,
+      maskedKey,
+      model: normalizeGeminiModel(row?.model),
+      enabled: Boolean(row?.enabled),
+      preTradeVeto: Boolean(row?.pre_trade_veto),
+      autoOptimizeInterval: clampAutoOptimizeInterval(row?.auto_optimize_interval),
+      hourlyCallLimit: clampHourlyCallLimit(row?.hourly_call_limit),
+      autoDiagnoseLosses: row?.auto_diagnose_losses === undefined || row?.auto_diagnose_losses === null ? true : Boolean(row.auto_diagnose_losses),
+      callsUsedLastHour: Number(countRow?.cnt ?? 0),
+    });
+  }
+
+  if (route === 'ai/config' && method === 'PUT') {
+    const body = (await request.json().catch(() => ({}))) as {
+      geminiApiKey?: string;
+      model?: string;
+      enabled?: boolean;
+      preTradeVeto?: boolean;
+      autoOptimizeInterval?: number;
+      hourlyCallLimit?: number;
+      autoDiagnoseLosses?: boolean;
+    };
+
+    const existing = await db
+      .prepare(
+        `SELECT gemini_api_key_enc, gemini_api_key_iv, model, enabled, pre_trade_veto, auto_optimize_interval, hourly_call_limit, auto_diagnose_losses
+         FROM user_ai_config WHERE user_id = ?`
+      )
+      .bind(session.sub)
+      .first<{
+        gemini_api_key_enc: string | null;
+        gemini_api_key_iv: string | null;
+        model: string;
+        enabled: number;
+        pre_trade_veto: number;
+        auto_optimize_interval: number;
+        hourly_call_limit: number;
+        auto_diagnose_losses: number | null;
+      }>();
+
+    let keyEnc = existing?.gemini_api_key_enc ?? null;
+    let keyIv = existing?.gemini_api_key_iv ?? null;
+
+    if (typeof body.geminiApiKey === 'string' && body.geminiApiKey.trim().length > 0) {
+      const trimmedKey = body.geminiApiKey.trim();
+      if (trimmedKey.length < 20) {
+        return jsonResponse(
+          { ok: false, error: 'Please provide a valid Gemini API key (min 20 characters).' },
+          400
+        );
+      }
+      const enc = await encryptSecretValue(trimmedKey, masterKey);
+      keyEnc = enc.cipherText;
+      keyIv = enc.iv;
+    }
+
+    const nextModel = body.model !== undefined ? normalizeGeminiModel(body.model) : normalizeGeminiModel(existing?.model);
+    const nextEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing?.enabled ?? 0;
+    const nextPreTradeVeto =
+      body.preTradeVeto !== undefined ? (body.preTradeVeto ? 1 : 0) : existing?.pre_trade_veto ?? 0;
+    const nextInterval =
+      body.autoOptimizeInterval !== undefined
+        ? clampAutoOptimizeInterval(body.autoOptimizeInterval)
+        : clampAutoOptimizeInterval(existing?.auto_optimize_interval);
+    const nextLimit =
+      body.hourlyCallLimit !== undefined
+        ? clampHourlyCallLimit(body.hourlyCallLimit)
+        : existing?.hourly_call_limit !== undefined
+          ? clampHourlyCallLimit(existing.hourly_call_limit)
+          : 0;
+    const nextAutoDiagnose =
+      body.autoDiagnoseLosses !== undefined
+        ? body.autoDiagnoseLosses
+          ? 1
+          : 0
+        : existing?.auto_diagnose_losses ?? 1;
+    const now = Date.now();
+
+    await db
+      .prepare(
+        `INSERT INTO user_ai_config (
+           user_id, gemini_api_key_enc, gemini_api_key_iv, model, enabled, pre_trade_veto, auto_optimize_interval, hourly_call_limit, auto_diagnose_losses, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           gemini_api_key_enc = excluded.gemini_api_key_enc,
+           gemini_api_key_iv = excluded.gemini_api_key_iv,
+           model = excluded.model,
+           enabled = excluded.enabled,
+           pre_trade_veto = excluded.pre_trade_veto,
+           auto_optimize_interval = excluded.auto_optimize_interval,
+           hourly_call_limit = excluded.hourly_call_limit,
+           auto_diagnose_losses = excluded.auto_diagnose_losses,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        session.sub,
+        keyEnc,
+        keyIv,
+        nextModel,
+        nextEnabled,
+        nextPreTradeVeto,
+        nextInterval,
+        nextLimit,
+        nextAutoDiagnose,
+        now
+      )
+      .run();
+
+    let maskedKey: string | null = null;
+    if (keyEnc && keyIv) {
+      try {
+        const plain = await decryptSecretValue(keyEnc, keyIv, masterKey);
+        maskedKey = plain ? maskApiKey(plain) : null;
+      } catch {
+        maskedKey = null;
+      }
+    }
+
+    const oneHourAgo = now - 3_600_000;
+    const countRow = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM ai_agent_logs WHERE user_id = ? AND created_at >= ?')
+      .bind(session.sub, oneHourAgo)
+      .first<{ cnt: number }>();
+
+    return jsonResponse({
+      ok: true,
+      config: {
+        hasKey: Boolean(keyEnc && keyIv),
+        maskedKey,
+        model: nextModel,
+        enabled: Boolean(nextEnabled),
+        preTradeVeto: Boolean(nextPreTradeVeto),
+        autoOptimizeInterval: nextInterval,
+        hourlyCallLimit: nextLimit,
+        autoDiagnoseLosses: Boolean(nextAutoDiagnose),
+        callsUsedLastHour: Number(countRow?.cnt ?? 0),
+      },
+    });
+  }
+
+  if (route === 'ai/key' && method === 'DELETE') {
+    await db
+      .prepare(
+        'UPDATE user_ai_config SET gemini_api_key_enc = NULL, gemini_api_key_iv = NULL, enabled = 0, updated_at = ? WHERE user_id = ?'
+      )
+      .bind(Date.now(), session.sub)
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
+  if (route === 'ai/models' && method === 'GET') {
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+    const row = await db
+      .prepare('SELECT gemini_api_key_enc, gemini_api_key_iv FROM user_ai_config WHERE user_id = ?')
+      .bind(session.sub)
+      .first<{ gemini_api_key_enc: string | null; gemini_api_key_iv: string | null }>();
+
+    let apiKey: string | null = null;
+    if (row?.gemini_api_key_enc && row?.gemini_api_key_iv) {
+      try {
+        apiKey = await decryptSecretValue(row.gemini_api_key_enc, row.gemini_api_key_iv, masterKey);
+      } catch {
+        apiKey = null;
+      }
+    }
+
+    const discovered = await discoverLiveGeminiModels({
+      apiKey,
+      cacheScope: session.sub,
+      forceRefresh,
+    });
+    return jsonResponse({
+      ok: true,
+      source: discovered.source,
+      models: discovered.models,
+    });
+  }
+
+  if (route === 'ai/brain-state' && method === 'GET') {
+    const row = await db
+      .prepare(
+        'SELECT weights_json, total_trades_learned, version, updated_at FROM ai_brain_state WHERE user_id = ?'
+      )
+      .bind(session.sub)
+      .first<{
+        weights_json: string;
+        total_trades_learned: number;
+        version: number;
+        updated_at: number;
+      }>();
+
+    let state: unknown = null;
+    if (row?.weights_json) {
+      try {
+        state = JSON.parse(row.weights_json);
+      } catch {
+        state = null;
+      }
+    }
+    return jsonResponse({
+      ok: true,
+      state,
+      totalTradesLearned: Number(row?.total_trades_learned ?? 0),
+      version: Number(row?.version ?? 1),
+      updatedAt: row?.updated_at ?? null,
+    });
+  }
+
+  if (route === 'ai/brain-state' && method === 'PUT') {
+    const body = (await request.json().catch(() => ({}))) as {
+      state?: Record<string, unknown>;
+      totalTradesLearned?: number;
+      version?: number;
+    };
+    if (!body.state || typeof body.state !== 'object') {
+      return jsonResponse({ ok: false, error: 'Brain state payload required.' }, 400);
+    }
+    const now = Date.now();
+    await db
+      .prepare(
+        `INSERT INTO ai_brain_state (user_id, weights_json, total_trades_learned, version, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           weights_json = excluded.weights_json,
+           total_trades_learned = excluded.total_trades_learned,
+           version = excluded.version,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        session.sub,
+        JSON.stringify(body.state),
+        Math.max(0, Math.round(Number(body.totalTradesLearned) || 0)),
+        Math.max(1, Math.round(Number(body.version) || 1)),
+        now
+      )
+      .run();
+    return jsonResponse({ ok: true, updatedAt: now });
+  }
+
+  if (route === 'ai/lessons' && method === 'GET') {
+    const rows = await db
+      .prepare(
+        `SELECT id, source_trade_id, symbol, market_mode, category, lesson_text, root_cause, confidence, times_validated, pinned, active, created_at, updated_at
+         FROM ai_learned_lessons
+         WHERE user_id = ? AND active = 1
+         ORDER BY pinned DESC, confidence DESC, updated_at DESC
+         LIMIT 50`
+      )
+      .bind(session.sub)
+      .all<{
+        id: string;
+        source_trade_id: string | null;
+        symbol: string | null;
+        market_mode: string | null;
+        category: string | null;
+        lesson_text: string;
+        root_cause: string | null;
+        confidence: number;
+        times_validated: number;
+        pinned: number;
+        active: number;
+        created_at: number;
+        updated_at: number;
+      }>();
+
+    const lessons = (rows.results ?? []).map((r) => ({
+      id: r.id,
+      sourceTradeId: r.source_trade_id,
+      symbol: r.symbol,
+      marketMode: r.market_mode,
+      category: r.category,
+      lessonText: r.lesson_text,
+      rootCause: r.root_cause,
+      confidence: r.confidence,
+      timesValidated: r.times_validated,
+      pinned: Boolean(r.pinned),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+    return jsonResponse({ ok: true, lessons });
+  }
+
+  if (route.startsWith('ai/lessons/') && method === 'PATCH') {
+    const lessonId = route.slice('ai/lessons/'.length).trim();
+    const body = (await request.json().catch(() => ({}))) as { pinned?: boolean };
+    await db
+      .prepare('UPDATE ai_learned_lessons SET pinned = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+      .bind(body.pinned ? 1 : 0, Date.now(), lessonId, session.sub)
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
+  if (route.startsWith('ai/lessons/') && method === 'DELETE') {
+    const lessonId = route.slice('ai/lessons/'.length).trim();
+    await db
+      .prepare('UPDATE ai_learned_lessons SET active = 0, updated_at = ? WHERE id = ? AND user_id = ?')
+      .bind(Date.now(), lessonId, session.sub)
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
+  if (route === 'ai/logs' && method === 'GET') {
+    const rows = await db
+      .prepare(
+        `SELECT id, action, symbol, decision, summary, payload_json, created_at
+         FROM ai_agent_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`
+      )
+      .bind(session.sub)
+      .all<{
+        id: string;
+        action: string;
+        symbol: string | null;
+        decision: string | null;
+        summary: string | null;
+        payload_json: string | null;
+        created_at: number;
+      }>();
+
+    const logs = (rows.results ?? []).map((r) => {
+      let payload: unknown = null;
+      if (r.payload_json) {
+        try {
+          payload = JSON.parse(r.payload_json);
+        } catch {
+          payload = null;
+        }
+      }
+      return {
+        id: r.id,
+        action: r.action,
+        symbol: r.symbol,
+        decision: r.decision,
+        summary: r.summary,
+        payload,
+        createdAt: r.created_at,
+      };
+    });
+
+    return jsonResponse({ ok: true, logs });
+  }
+
+  if (route === 'ai/agent' && method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      action?: 'pre_trade_veto' | 'optimize_strategy' | 'copilot_chat' | 'trade_autopsy';
+      symbol?: string;
+      marketMode?: string;
+      side?: string;
+      tradeId?: string;
+      candleCloseTime?: number | string;
+      systemInstruction?: string;
+      prompt?: string;
+      contents?: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+      modelOverride?: string;
+      autoFallback?: boolean;
+    };
+
+    const action = body.action;
+    if (
+      action !== 'pre_trade_veto' &&
+      action !== 'optimize_strategy' &&
+      action !== 'copilot_chat' &&
+      action !== 'trade_autopsy'
+    ) {
+      return jsonResponse({ ok: false, error: 'Invalid AI agent action.' }, 400);
+    }
+    if (!body.prompt || typeof body.prompt !== 'string' || body.prompt.trim().length === 0) {
+      return jsonResponse({ ok: false, error: 'Prompt is required.' }, 400);
+    }
+
+    const row = await db
+      .prepare(
+        `SELECT gemini_api_key_enc, gemini_api_key_iv, model, enabled, pre_trade_veto, hourly_call_limit
+         FROM user_ai_config WHERE user_id = ?`
+      )
+      .bind(session.sub)
+      .first<{
+        gemini_api_key_enc: string | null;
+        gemini_api_key_iv: string | null;
+        model: string;
+        enabled: number;
+        pre_trade_veto: number;
+        hourly_call_limit: number;
+      }>();
+
+    if (!row || !row.gemini_api_key_enc || !row.gemini_api_key_iv) {
+      return jsonResponse(
+        { ok: false, code: 'AI_KEY_MISSING', error: 'No Gemini API key configured in Settings.' },
+        400
+      );
+    }
+    if (!row.enabled) {
+      return jsonResponse(
+        { ok: false, code: 'AI_AGENT_DISABLED', error: 'Gemini AI Quant Agent is currently turned OFF.' },
+        400
+      );
+    }
+
+    const now = Date.now();
+
+    // Duplicate-call guard ONLY for automated background trade_autopsy keyed by tradeId
+    const autopsyLogId =
+      action === 'trade_autopsy' && body.tradeId
+        ? `autopsy_${session.sub}_${String(body.tradeId).replace(/[^a-zA-Z0-9_\-]/g, '')}`
+        : null;
+
+    if (autopsyLogId) {
+      const existingAutopsy = await db
+        .prepare('SELECT id, payload_json FROM ai_agent_logs WHERE id = ? AND user_id = ?')
+        .bind(autopsyLogId, session.sub)
+        .first<{ id: string; payload_json: string | null }>();
+      if (existingAutopsy) {
+        let parsedExisting: Record<string, unknown> | null = null;
+        if (existingAutopsy.payload_json) {
+          try {
+            parsedExisting = JSON.parse(existingAutopsy.payload_json) as Record<string, unknown>;
+          } catch {
+            parsedExisting = null;
+          }
+        }
+        return jsonResponse({
+          ok: true,
+          action,
+          deduplicated: true,
+          logId: existingAutopsy.id,
+          data: parsedExisting,
+        });
+      }
+    }
+
+    let cacheKey: string | null = null;
+    if (action === 'pre_trade_veto' && body.symbol && body.side) {
+      cacheKey = buildPreTradeVetoCacheKey({
+        userId: session.sub,
+        marketMode: body.marketMode || 'futures',
+        symbol: body.symbol,
+        side: body.side,
+        candleCloseTime: body.candleCloseTime ?? Math.floor(now / 60_000),
+      });
+      const cached = getCachedVetoResponse(cacheKey, now);
+      if (cached) {
+        return jsonResponse({ ...cached, cached: true });
+      }
+    }
+
+    const limit = clampHourlyCallLimit(row.hourly_call_limit);
+    const oneHourAgo = now - 3_600_000;
+    const countRow = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM ai_agent_logs WHERE user_id = ? AND created_at >= ?')
+      .bind(session.sub, oneHourAgo)
+      .first<{ cnt: number }>();
+
+    const used = Number(countRow?.cnt ?? 0);
+    // Bypass hourly block completely when hourly_call_limit <= 0 (Unlimited mode)
+    if (limit > 0 && used >= limit) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'AI_QUOTA_GUARD',
+          error: `Hourly AI call limit reached (${used}/${limit}).`,
+          callsUsedLastHour: used,
+          hourlyCallLimit: limit,
+        },
+        429,
+        { 'Retry-After': '300' }
+      );
+    }
+
+    let apiKey = '';
+    try {
+      apiKey = await decryptSecretValue(row.gemini_api_key_enc, row.gemini_api_key_iv, masterKey);
+    } catch {
+      return jsonResponse(
+        { ok: false, code: 'AI_KEY_DECRYPT_FAILED', error: 'Stored Gemini key could not be decrypted.' },
+        500
+      );
+    }
+
+    // Inject Top 12 active learned lessons + Brain 1 summary into copilot_chat / pre_trade_veto / optimize_strategy
+    let memoryContext = '';
+    if (action !== 'trade_autopsy') {
+      const [lessonsRes, brainRes] = await Promise.all([
+        db
+          .prepare(
+            `SELECT symbol, category, lesson_text, confidence, times_validated
+             FROM ai_learned_lessons
+             WHERE user_id = ? AND active = 1
+             ORDER BY pinned DESC, confidence DESC, updated_at DESC
+             LIMIT 12`
+          )
+          .bind(session.sub)
+          .all<{
+            symbol: string | null;
+            category: string | null;
+            lesson_text: string;
+            confidence: number;
+            times_validated: number;
+          }>()
+          .catch(() => ({ results: [] })),
+        db
+          .prepare('SELECT total_trades_learned, weights_json FROM ai_brain_state WHERE user_id = ?')
+          .bind(session.sub)
+          .first<{ total_trades_learned: number; weights_json: string }>()
+          .catch(() => null),
+      ]);
+
+      const lessonsList = lessonsRes.results ?? [];
+      if (lessonsList.length > 0) {
+        memoryContext += `\n\n[PERSISTENT LEARNED LESSONS FROM PAST TRADES (${lessonsList.length})]:\n${lessonsList
+          .map(
+            (l, idx) =>
+              `${idx + 1}. [${l.category || 'GENERAL'}${l.symbol ? ` · ${l.symbol}` : ''} · ${(
+                l.confidence * 100
+              ).toFixed(0)}% conf · ${l.times_validated}x] ${l.lesson_text}`
+          )
+          .join('\n')}`;
+      }
+      if (brainRes && brainRes.total_trades_learned > 0) {
+        memoryContext += `\n\n[BRAIN 1 ONLINE ALGO LEARNED TRADES]: ${brainRes.total_trades_learned} trades.`;
+      }
+    }
+
+    const expectJson = action !== 'copilot_chat';
+    const canOverride = action === 'copilot_chat' || action === 'optimize_strategy';
+    let targetModel = normalizeGeminiModel(row.model);
+    if (canOverride && body.modelOverride && body.modelOverride.trim().length > 0) {
+      if (!isValidGeminiTextModelId(body.modelOverride)) {
+        return jsonResponse(
+          { ok: false, code: 'INVALID_MODEL_ID', error: 'Unsupported or non-text Gemini model ID.' },
+          400
+        );
+      }
+      targetModel = normalizeGeminiModel(body.modelOverride);
+    }
+
+    const baseInstruction =
+      body.systemInstruction?.slice(0, 6000) ||
+      'You are DepthFlow Institutional Quant AI. Respond concisely and strictly follow requested schemas.';
+
+    const geminiRes = await callGeminiGenerateContent({
+      apiKey,
+      model: targetModel,
+      systemInstruction: `${baseInstruction}${memoryContext}`.slice(0, 10_000),
+      userPrompt: body.prompt.slice(0, 18_000),
+      contents: action === 'copilot_chat' && Array.isArray(body.contents) ? body.contents.slice(-10) : undefined,
+      expectJson,
+      autoFallback: body.autoFallback,
+      timeoutMs: 15_000,
+    });
+
+    if (!geminiRes.ok) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: geminiRes.code,
+          error: geminiRes.error,
+        },
+        geminiRes.status
+      );
+    }
+
+    let parsedJson: Record<string, unknown> | null = null;
+    if (expectJson) {
+      try {
+        parsedJson = JSON.parse(geminiRes.text) as Record<string, unknown>;
+      } catch {
+        parsedJson = null;
+      }
+    }
+
+    const decisionStr =
+      action === 'pre_trade_veto' && parsedJson && typeof parsedJson.decision === 'string'
+        ? parsedJson.decision
+        : action === 'optimize_strategy'
+          ? 'PROPOSAL'
+          : action === 'trade_autopsy'
+            ? String(parsedJson?.category || 'AUTOPSY')
+            : 'REPLY';
+
+    const summaryStr =
+      parsedJson && typeof parsedJson.rationale === 'string'
+        ? parsedJson.rationale.slice(0, 240)
+        : parsedJson && typeof parsedJson.actionableLesson === 'string'
+          ? parsedJson.actionableLesson.slice(0, 240)
+          : parsedJson && typeof parsedJson.summary === 'string'
+            ? parsedJson.summary.slice(0, 240)
+            : geminiRes.text.slice(0, 240);
+
+    const logId = autopsyLogId || `ai_${crypto.randomUUID().replace(/-/g, '')}`;
+    await db
+      .prepare(
+        `INSERT INTO ai_agent_logs (id, user_id, action, symbol, decision, summary, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        logId,
+        session.sub,
+        action,
+        body.symbol ? String(body.symbol).toUpperCase().slice(0, 24) : null,
+        decisionStr.slice(0, 32),
+        summaryStr,
+        JSON.stringify(parsedJson ?? { text: geminiRes.text.slice(0, 2000) }),
+        now
+      )
+      .run();
+
+    // Upsert/merge distilled lesson into ai_learned_lessons on trade_autopsy
+    if (action === 'trade_autopsy' && parsedJson && typeof parsedJson.actionableLesson === 'string') {
+      const lessonText = parsedJson.actionableLesson.trim().slice(0, 400);
+      const category = String(parsedJson.category || 'GENERAL').toUpperCase().slice(0, 40);
+      const rootCause =
+        typeof parsedJson.rootCauseTitle === 'string'
+          ? parsedJson.rootCauseTitle.trim().slice(0, 140)
+          : null;
+      const sym = body.symbol ? String(body.symbol).toUpperCase().slice(0, 24) : null;
+      const marketMode = body.marketMode === 'spot' ? 'spot' : 'futures';
+      const conf = Math.max(0.4, Math.min(0.95, Number(parsedJson.confidence) || 0.65));
+
+      const existingLesson = await db
+        .prepare(
+          `SELECT id, confidence, times_validated FROM ai_learned_lessons
+           WHERE user_id = ? AND active = 1 AND category = ? AND COALESCE(symbol, '') = COALESCE(?, '')
+           LIMIT 1`
+        )
+        .bind(session.sub, category, sym)
+        .first<{ id: string; confidence: number; times_validated: number }>();
+
+      if (existingLesson) {
+        const nextConf = Math.min(0.98, Math.max(existingLesson.confidence, conf) + 0.06);
+        await db
+          .prepare(
+            `UPDATE ai_learned_lessons
+             SET lesson_text = ?, root_cause = COALESCE(?, root_cause), confidence = ?, times_validated = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?`
+          )
+          .bind(
+            lessonText,
+            rootCause,
+            nextConf,
+            existingLesson.times_validated + 1,
+            now,
+            existingLesson.id,
+            session.sub
+          )
+          .run();
+      } else {
+        const lessonId = `les_${crypto.randomUUID().replace(/-/g, '')}`;
+        await db
+          .prepare(
+            `INSERT INTO ai_learned_lessons (
+               id, user_id, source_trade_id, symbol, market_mode, category, lesson_text, root_cause, confidence, times_validated, pinned, active, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?)`
+          )
+          .bind(
+            lessonId,
+            session.sub,
+            body.tradeId ? String(body.tradeId).slice(0, 80) : null,
+            sym,
+            marketMode,
+            category,
+            lessonText,
+            rootCause,
+            conf,
+            now,
+            now
+          )
+          .run();
+
+        // Cap active unpinned lessons at top 25 by confidence + recency
+        await db
+          .prepare(
+            `UPDATE ai_learned_lessons SET active = 0
+             WHERE user_id = ? AND active = 1 AND pinned = 0
+               AND id NOT IN (
+                 SELECT id FROM ai_learned_lessons
+                 WHERE user_id = ? AND active = 1
+                 ORDER BY pinned DESC, confidence DESC, updated_at DESC
+                 LIMIT 25
+               )`
+          )
+          .bind(session.sub, session.sub)
+          .run()
+          .catch(() => null);
+      }
+    }
+
+    const responsePayload: Record<string, unknown> = {
+      ok: true,
+      action,
+      modelUsed: geminiRes.modelUsed,
+      usedFallback: geminiRes.usedFallback,
+      text: geminiRes.text,
+      data: parsedJson,
+      logId,
+      cached: false,
+      callsUsedLastHour: used + 1,
+      hourlyCallLimit: limit,
+    };
+
+    if (cacheKey && parsedJson) {
+      setCachedVetoResponse(cacheKey, responsePayload, now);
+    }
+
+    return jsonResponse(responsePayload);
   }
 
   return jsonResponse({ ok: false, error: `Unknown API route: /api/${route}` }, 404);

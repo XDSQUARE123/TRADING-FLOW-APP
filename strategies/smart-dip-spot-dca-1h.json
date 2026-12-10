@@ -1,0 +1,58 @@
+{
+  "schemaVersion": "1.0",
+  "id": "smart-dip-spot-dca-1h",
+  "name": "Smart Dip Spot DCA (1h)",
+  "description": "Spot 1h dip accumulation combining lower Bollinger Band %B, oversold RSI(14), and Stochastic RSI bullish cross with automated 3-TP profit banking & breakeven protection.",
+  "author": "DepthFlow Quant",
+  "tags": ["SPOT", "DCA", "MEAN_REVERSION", "1H"],
+  "marketMode": "spot",
+  "universeMode": "CUSTOM_LIST",
+  "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "SUIUSDT"],
+  "topVolumeLimit": 7,
+  "timeframe": "1h",
+  "htfTimeframe": "4h",
+  "directionMode": "LONG_ONLY",
+  "longEntry": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sd-bb", "metric": "BB_PERCENT_B", "comparator": "<=", "value": 20, "enabled": true },
+      { "id": "sd-rsi", "metric": "RSI_14", "comparator": "<=", "value": 35, "enabled": true },
+      { "id": "sd-stoch", "metric": "STOCH_RSI_K", "comparator": "CROSSES_ABOVE", "value": 20, "enabled": true }
+    ]
+  },
+  "shortEntry": {
+    "logic": "AND",
+    "conditions": []
+  },
+  "exitLong": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sd-exit", "metric": "BB_PERCENT_B", "comparator": ">=", "value": 90, "enabled": true }
+    ]
+  },
+  "execution": {
+    "style": "SWING",
+    "orderType": "LIMIT",
+    "entryPullbackPct": 0.15,
+    "stopLossMode": "ATR_MULT",
+    "stopLossValue": 2.0,
+    "tp1RR": 1.5,
+    "tp2RR": 2.5,
+    "tp3RR": 4.0,
+    "tpSplits": [40, 35, 25],
+    "autoBreakevenOnTp1": true,
+    "trailingStopCallbackPct": 0.8
+  },
+  "risk": {
+    "startingCapitalUsd": 100,
+    "riskPerTradePct": 2.0,
+    "leverage": 1,
+    "marginMode": "ISOLATED",
+    "maxConcurrentTrades": 2,
+    "cooldownSec": 3600,
+    "autoPaperTrade": true
+  },
+  "attachedMoneyPlanId": null,
+  "createdAt": 1765311600000,
+  "updatedAt": 1765311600000
+}

@@ -76,6 +76,10 @@ export function OpportunityFeed({
   const [sortBy, setSortBy] = useState<SortOption>('score');
 
   const watchSet = useMemo(() => new Set(watchlist), [watchlist]);
+  const livePairBySymbol = useMemo(
+    () => new Map(pairs.map((p) => [p.symbol, p])),
+    [pairs]
+  );
 
   const effectiveTab: FeedTab = activeSection === 'watchlist' ? 'markets' : feedTab;
 
@@ -390,7 +394,14 @@ export function OpportunityFeed({
               {filteredSignals.slice(0, 35).map((signal) => {
                 const isSelected = selectedSymbol === signal.symbol;
                 const isPinned = watchSet.has(signal.symbol);
-                const isUp1m = signal.change1mPct >= 0;
+                const livePair = livePairBySymbol.get(signal.symbol);
+                const livePrice = livePair && livePair.price > 0 ? livePair.price : signal.price;
+                const live1mPct = livePair ? livePair.change1mPct : signal.change1mPct;
+                const live24hPct =
+                  livePair && Number.isFinite(livePair.change24hPct)
+                    ? livePair.change24hPct
+                    : signal.change24hPct;
+                const isUp1m = live1mPct >= 0;
 
                 return (
                   <div
@@ -445,7 +456,7 @@ export function OpportunityFeed({
                         onClick={() => onSelectSymbol(signal.symbol)}
                         className="text-right font-mono text-[13px] font-semibold text-slate-900 dark:text-white tabular-nums"
                       >
-                        ${formatPrice(signal.price)}
+                        ${formatPrice(livePrice)}
                       </button>
 
                       <button
@@ -460,10 +471,16 @@ export function OpportunityFeed({
                               : 'text-rose-600 dark:text-rose-400'
                           }`}
                         >
-                          {formatSignedPct(signal.change1mPct)}
+                          {formatSignedPct(live1mPct)}
                         </div>
-                        <div className="text-[10.5px] text-slate-500 dark:text-[#7D8294]">
-                          24h {formatSignedPct(signal.change24hPct, 1)}
+                        <div
+                          className={`text-[10.5px] font-medium ${
+                            live24hPct >= 0
+                              ? 'text-emerald-600/90 dark:text-emerald-300/90'
+                              : 'text-rose-600/90 dark:text-rose-300/90'
+                          }`}
+                        >
+                          24h {formatSignedPct(live24hPct, 2)}
                         </div>
                       </button>
 
@@ -472,7 +489,7 @@ export function OpportunityFeed({
                         onClick={() => onSelectSymbol(signal.symbol)}
                         className="text-right font-mono text-[12px] text-slate-700 dark:text-[#C8CDDC] tabular-nums"
                       >
-                        {formatCompactUsd(signal.quoteVolume24h)}
+                        {formatCompactUsd(livePair?.quoteVolume24h ?? signal.quoteVolume24h)}
                       </button>
 
                       <button
@@ -526,18 +543,30 @@ export function OpportunityFeed({
                           </div>
                         </button>
 
-                        <div className="text-right shrink-0">
-                          <div className="font-mono text-[14px] font-bold text-slate-900 dark:text-white tabular-nums">
-                            ${formatPrice(signal.price)}
+                        <div className="text-right shrink-0 font-mono tabular-nums">
+                          <div className="text-[14px] font-bold text-slate-900 dark:text-white">
+                            ${formatPrice(livePrice)}
                           </div>
-                          <div
-                            className={`font-mono text-xs font-semibold tabular-nums ${
-                              isUp1m
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-rose-600 dark:text-rose-400'
-                            }`}
-                          >
-                            {formatSignedPct(signal.change1mPct)} (1m)
+                          <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[11px]">
+                            <span
+                              className={`font-semibold ${
+                                isUp1m
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-rose-600 dark:text-rose-400'
+                              }`}
+                            >
+                              {formatSignedPct(live1mPct)} <span className="opacity-70">1m</span>
+                            </span>
+                            <span className="text-slate-400 dark:text-[#6F7486]">·</span>
+                            <span
+                              className={`font-medium ${
+                                live24hPct >= 0
+                                  ? 'text-emerald-600 dark:text-emerald-300'
+                                  : 'text-rose-600 dark:text-rose-300'
+                              }`}
+                            >
+                              {formatSignedPct(live24hPct, 2)} <span className="opacity-70">24h</span>
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -770,7 +799,7 @@ function MarketPairRow({
             <div className="font-mono text-[14px] font-bold text-slate-900 dark:text-white tabular-nums">
               ${formatPrice(pair.price)}
             </div>
-            <div className="flex items-center justify-end gap-2 font-mono text-[11.5px] tabular-nums">
+            <div className="flex items-center justify-end gap-1.5 font-mono text-[11px] tabular-nums">
               <span
                 className={
                   isUp1m
@@ -778,17 +807,17 @@ function MarketPairRow({
                     : 'text-rose-600 dark:text-rose-400 font-semibold'
                 }
               >
-                {formatSignedPct(pair.change1mPct)}
+                {formatSignedPct(pair.change1mPct)} <span className="opacity-70">1m</span>
               </span>
               <span className="text-slate-400 dark:text-[#6F7486]">·</span>
               <span
                 className={
                   isUp24h
-                    ? 'text-emerald-600 dark:text-emerald-300'
-                    : 'text-rose-600 dark:text-rose-300'
+                    ? 'text-emerald-600 dark:text-emerald-300 font-medium'
+                    : 'text-rose-600 dark:text-rose-300 font-medium'
                 }
               >
-                {formatSignedPct(pair.change24hPct, 1)}
+                {formatSignedPct(pair.change24hPct, 2)} <span className="opacity-70">24h</span>
               </span>
             </div>
           </button>

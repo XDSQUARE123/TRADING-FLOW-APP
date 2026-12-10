@@ -92,13 +92,18 @@ class StrategyKlineQueue {
         await new Promise((r) => setTimeout(r, waitMs));
       }
 
-      const { candles } = await fetchBinanceKlines(
+      const { candles, isFallback } = await fetchBinanceKlines(
         task.symbol,
         task.interval,
         task.marketMode,
         task.limit,
         task.anchorPrice
       );
+      if (isFallback) {
+        // Never feed synthetic fallback candles into live Strategy Arena evaluation
+        task.resolve([]);
+        return;
+      }
       if (candles.length > 0) {
         this.cache.set(task.key, {
           expiresAt: Date.now() + this.cacheTtlMs,

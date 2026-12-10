@@ -36,6 +36,19 @@ export default defineConfig(() => {
     },
     build: {
       chunkSizeWarningLimit: 1200,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)/ },
+              { name: 'vendor-charts', test: /node_modules[\\/]lightweight-charts/ },
+              { name: 'vendor-icons', test: /node_modules[\\/]lucide-react/ },
+              { name: 'vendor-motion', test: /node_modules[\\/](motion|framer-motion)/ },
+              { name: 'vendor-genai', test: /node_modules[\\/]@google[\\/]genai/ },
+            ],
+          },
+        },
+      },
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

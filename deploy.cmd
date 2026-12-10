@@ -146,11 +146,25 @@ echo.
 REM ======================================================================
 REM [5/7] REMOTE CLOUDFLARE D1 MIGRATION
 REM ======================================================================
-echo %C_CYAN%[5/7] Applying idempotent SQL migration to remote D1 ^(%D1_NAME%^)...%C_RESET%
+echo %C_CYAN%[5/7] Applying idempotent SQL migrations to remote D1 ^(%D1_NAME%^)...%C_RESET%
 call bunx wrangler d1 execute %D1_NAME% --remote --file=%MIGRATION_FILE% --yes
 if errorlevel 1 (
-    set "FAIL_MSG=Remote D1 migration failed. Verify your database_id in wrangler.toml."
+    set "FAIL_MSG=Remote D1 migration 0001_init.sql failed. Verify your database_id in wrangler.toml."
     goto :deploy_failed
+)
+if exist "./migrations/0002_ai_agent.sql" (
+    call bunx wrangler d1 execute %D1_NAME% --remote --file=./migrations/0002_ai_agent.sql --yes
+    if errorlevel 1 (
+        set "FAIL_MSG=Remote D1 migration 0002_ai_agent.sql failed. Verify your database_id in wrangler.toml."
+        goto :deploy_failed
+    )
+)
+if exist "./migrations/0003_ai_memory_and_brain.sql" (
+    call bunx wrangler d1 execute %D1_NAME% --remote --file=./migrations/0003_ai_memory_and_brain.sql --yes
+    if errorlevel 1 (
+        set "FAIL_MSG=Remote D1 migration 0003_ai_memory_and_brain.sql failed. Verify your database_id in wrangler.toml."
+        goto :deploy_failed
+    )
 )
 echo %C_GREEN%  OK:%C_RESET% Remote D1 schema is up to date.
 echo.

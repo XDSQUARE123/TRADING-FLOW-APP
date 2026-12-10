@@ -13,6 +13,7 @@ import type {
   StrategyConfig,
   StrategyLogEntry,
   StrategyWindowInstance,
+  SymbolRuleEvalMatrix,
 } from '../types/strategy';
 import {
   buildStrategyPortfolioSettings,
@@ -34,6 +35,7 @@ import {
 } from '../utils/paperTradingEngine';
 import { computeEffectiveRiskPct } from '../utils/moneyManagement';
 import { strategyKlineQueue } from '../services/strategyKlineQueue';
+import { evaluatePreTradeVeto, type PreTradeVetoResult } from '../services/aiQuantAgent';
 
 const STRATEGIES_STORAGE_KEY = 'depthflow_custom_strategies_v2';
 const ARENA_WINDOWS_STORAGE_KEY = 'depthflow_arena_windows_v2';
@@ -143,6 +145,7 @@ function loadArenaWindows(
           logs: Array.isArray(w.logs)
             ? w.logs.slice(0, 40)
             : [makeLog('info', `Restored ${strategy.name} (${strategy.marketMode.toUpperCase()}) in Arena.`)],
+          liveRuleMatrix: {},
           lastBacktest: null,
           backtestRunning: false,
           scanCount: Number(w.scanCount) || 0,
@@ -190,6 +193,9 @@ export function useStrategyRunner(params: {
   aggressorFlow: AggressorFlowState | null;
   allMoneyPlans?: MoneyManagementPlan[];
   globalActivePlan?: MoneyManagementPlan | null;
+  aiAgentConfig?: { enabled: boolean; preTradeVeto: boolean } | null;
+  newsHeadlines?: string[];
+  onTradeClosed?: (trade: PaperTrade) => void;
   getLiveMarketQuote: (
     symbol: string,
     mode: MarketMode
@@ -204,6 +210,9 @@ export function useStrategyRunner(params: {
     aggressorFlow,
     allMoneyPlans = [],
     globalActivePlan = null,
+    aiAgentConfig = null,
+    newsHeadlines = [],
+    onTradeClosed,
     getLiveMarketQuote,
   } = params;
 
@@ -213,6 +222,34 @@ export function useStrategyRunner(params: {
   );
 
   const windowsRef = useRef<StrategyWindowInstance[]>(windows);
+  const onTradeClosedRef = useRef(onTradeClosed);
+  onTradeClosedRef.current = onTradeClosed;
+  const seenArenaClosedIdsRef = useRef<Set<string>>(
+    new Set(
+      windows
+        .flatMap((w) => w.trades)
+        .filter((t) => t.closedAt !== null && t.status !== 'EXPIRED' && t.status !== 'CANCELED')
+        .map((t) => t.id)
+    )
+  );
+
+  useEffect(() => {
+    const cb = onTradeClosedRef.current;
+    if (!cb) return;
+    for (const w of windows) {
+      for (const t of w.trades) {
+        if (
+          t.closedAt !== null &&
+          t.status !== 'EXPIRED' &&
+          t.status !== 'CANCELED' &&
+          !seenArenaClosedIdsRef.current.has(t.id)
+        ) {
+          seenArenaClosedIdsRef.current.add(t.id);
+          cb(t);
+        }
+      }
+    }
+  }, [windows]);
   const pairsRef = useRef<MarketPair[]>(pairs);
   const activeModeRef = useRef<MarketMode>(activeMarketMode);
   const watchlistRef = useRef<string[]>(watchlist);
@@ -387,6 +424,9 @@ export function useStrategyRunner(params: {
       const discoveredSignals: FullTradeSignal[] = [];
       const cooldownClone = { ...target.cooldownMap };
       const evaluatedBarMapClone = { ...target.lastEvaluatedCandleCloseMap };
+      const ruleMatrixClone: Record<string, SymbolRuleEvalMatrix> = {
+        ...(target.liveRuleMatrix ?? {}),
+      };
       const klineLimit = computeRecommendedKlineFetchLimit(strat);
       let waitingCloseCount = 0;
       let warmupSkippedReasons: string[] = [];
@@ -429,6 +469,10 @@ export function useStrategyRunner(params: {
           enforceClosedCandleGate: true,
         });
 
+        if (diag.ruleMatrix) {
+          ruleMatrixClone[symbol] = diag.ruleMatrix;
+        }
+
         if (diag.status === 'WAITING_NEXT_CLOSE' || diag.status === 'ALREADY_EVALUATED_BAR') {
           waitingCloseCount++;
         } else if (diag.status === 'SKIPPED_WARMUP') {
@@ -445,6 +489,36 @@ export function useStrategyRunner(params: {
       }
 
       const now = Date.now();
+      const vetoMap = new Map<string, PreTradeVetoResult>();
+      if (
+        discoveredSignals.length > 0 &&
+        strat.risk.autoPaperTrade &&
+        aiAgentConfig?.enabled &&
+        aiAgentConfig?.preTradeVeto
+      ) {
+        await Promise.all(
+          discoveredSignals.map(async (sig) => {
+            const veto = await evaluatePreTradeVeto({
+              symbol: sig.symbol,
+              marketMode: strat.marketMode,
+              side: sig.direction,
+              strategyName: strat.name,
+              entry: sig.entryPrice,
+              sl: sig.stopLoss,
+              tp1: sig.tp1,
+              rrRatio: sig.riskRewardRatio,
+              rsi14: sig.triggerSnapshot?.indicators.rsi14,
+              stochRsiK: sig.triggerSnapshot?.indicators.stochRsiK,
+              stochRsiD: sig.triggerSnapshot?.indicators.stochRsiD,
+              orderBookImbalance: sig.triggerSnapshot?.indicators.bidPressurePct,
+              headlines: newsHeadlines,
+              candleCloseTime: sig.triggerSnapshot?.candleCloseTime,
+            });
+            vetoMap.set(sig.id, veto);
+          })
+        );
+      }
+
       setWindows((prev) =>
         prev.map((w) => {
           if (w.windowId !== windowId) return w;
@@ -486,8 +560,45 @@ export function useStrategyRunner(params: {
 
               if (w.strategy.risk.autoPaperTrade) {
                 if (!canEnrollSignal(workingTrades, sig, activeSettings)) continue;
-                const curStats = computePortfolioStats(workingTrades, activeSettings);
-                const created = createPaperTradeFromSignal(sig, activeSettings, curStats.equityUsd);
+
+                let effectiveSettings = activeSettings;
+                const veto = vetoMap.get(sig.id);
+                if (veto) {
+                  if (veto.decision === 'VETO') {
+                    newLogs.push(
+                      makeLog(
+                        'warn',
+                        `AI VETO blocked ${sig.baseAsset}/USDT ${sig.direction} (${veto.confidence}%): ${veto.rationale}`,
+                        now,
+                        sig.triggerSnapshot
+                      )
+                    );
+                    continue;
+                  }
+                  if (veto.decision === 'REDUCE_SIZE') {
+                    effectiveSettings = {
+                      ...activeSettings,
+                      riskPerTradePct: activeSettings.riskPerTradePct * 0.5,
+                      fixedMarginUsd: activeSettings.fixedMarginUsd * 0.5,
+                      fixedRiskUsd: (activeSettings.fixedRiskUsd ?? 25) * 0.5,
+                    };
+                    newLogs.push(
+                      makeLog(
+                        'info',
+                        `AI REDUCE_SIZE (0.5x) on ${sig.baseAsset}/USDT ${sig.direction}: ${veto.rationale}`,
+                        now,
+                        sig.triggerSnapshot
+                      )
+                    );
+                  }
+                }
+
+                const curStats = computePortfolioStats(workingTrades, effectiveSettings);
+                const created = createPaperTradeFromSignal(
+                  sig,
+                  effectiveSettings,
+                  curStats.equityUsd
+                );
                 const takerFeePct =
                   w.strategy.marketMode === 'spot'
                     ? activeSettings.spotFeeRatePct
@@ -552,6 +663,7 @@ export function useStrategyRunner(params: {
             emittedSignals: nextSignals,
             equityHistory: nextEqHistory,
             logs: newLogs.length > 0 ? [...newLogs, ...w.logs].slice(0, 40) : w.logs,
+            liveRuleMatrix: { ...(w.liveRuleMatrix ?? {}), ...ruleMatrixClone },
             scanCount: w.scanCount + 1,
             lastEvaluatedCandleCloseMap: evaluatedBarMapClone,
             lastEvaluatedAt: now,
@@ -689,6 +801,7 @@ export function useStrategyRunner(params: {
             activatedNow
           ),
         ],
+        liveRuleMatrix: {},
         lastBacktest: null,
         backtestRunning: false,
         scanCount: 0,
@@ -793,6 +906,7 @@ export function useStrategyRunner(params: {
                 0,
                 40
               ),
+              liveRuleMatrix: {},
               cooldownMap: {},
               scanCount: 0,
             }

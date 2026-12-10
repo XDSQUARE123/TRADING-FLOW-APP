@@ -9,6 +9,7 @@ import type {
   PaperPortfolioStats,
   PaperTrade,
   TradeStyle,
+  TradeTriggerRuleCheck,
   TradeTriggerSnapshot,
 } from './market';
 
@@ -16,6 +17,8 @@ export type StrategySchemaVersion = '1.0';
 
 export type StrategyMetricId =
   | 'RSI_14'
+  | 'STOCH_RSI_K'
+  | 'STOCH_RSI_D'
   | 'EMA_9_VS_21_PCT'
   | 'EMA_21_VS_50_PCT'
   | 'EMA_50_VS_200_PCT'
@@ -39,6 +42,7 @@ export interface StrategyCondition {
   comparator: StrategyComparator;
   value: number;
   enabled: boolean;
+  candleOffset?: number;
 }
 
 export interface StrategyRuleGroup {
@@ -91,9 +95,12 @@ export interface StrategyConfig {
   symbols: string[];
   topVolumeLimit: number;
   timeframe: KlineInterval;
+  htfTimeframe?: KlineInterval | null;
   directionMode: StrategyDirectionMode;
   longEntry: StrategyRuleGroup;
   shortEntry: StrategyRuleGroup;
+  exitLong?: StrategyRuleGroup;
+  exitShort?: StrategyRuleGroup;
   execution: StrategyExecutionParams;
   risk: StrategyRiskParams;
   /** Optional override Money Plan ID; null/undefined uses Global Active Money Plan */
@@ -128,6 +135,31 @@ export interface StrategyBacktestResult {
   completedAt: number;
 }
 
+export interface SymbolRuleEvalMatrix {
+  symbol: string;
+  timeframe: KlineInterval;
+  candleCloseTimeMs: number | null;
+  evaluatedAt: number;
+  referencePrice: number;
+  status:
+    | 'TRIGGERED'
+    | 'NO_MATCH'
+    | 'WAITING_NEXT_CLOSE'
+    | 'ALREADY_EVALUATED_BAR'
+    | 'SKIPPED_WARMUP'
+    | 'COOLDOWN';
+  longLogic: StrategyLogicOperator;
+  longMet: number;
+  longTotal: number;
+  longPassed: boolean;
+  longRules: TradeTriggerRuleCheck[];
+  shortLogic: StrategyLogicOperator;
+  shortMet: number;
+  shortTotal: number;
+  shortPassed: boolean;
+  shortRules: TradeTriggerRuleCheck[];
+}
+
 export interface StrategyWindowInstance {
   windowId: string;
   strategy: StrategyConfig;
@@ -138,6 +170,7 @@ export interface StrategyWindowInstance {
   emittedSignals: FullTradeSignal[];
   equityHistory: number[];
   logs: StrategyLogEntry[];
+  liveRuleMatrix?: Record<string, SymbolRuleEvalMatrix>;
   lastBacktest?: StrategyBacktestResult | null;
   backtestRunning?: boolean;
   scanCount: number;

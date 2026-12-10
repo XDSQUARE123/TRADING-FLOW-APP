@@ -176,14 +176,13 @@ export function calculateLiquidationPrice(params: {
       : 0;
 
   const effectiveMarginRate = initialMarginRate + extraBufferRate;
-  const distanceFrac = Math.max(0.001, effectiveMarginRate - mmr);
 
   if (direction === 'LONG') {
-    const raw = entryPrice * (1 - distanceFrac);
+    const raw = (entryPrice * (1 - effectiveMarginRate)) / Math.max(0.001, 1 - mmr);
     return { liqPrice: Math.max(0, raw), mmr };
   }
 
-  const raw = entryPrice * (1 + distanceFrac);
+  const raw = (entryPrice * (1 + effectiveMarginRate)) / (1 + mmr);
   return { liqPrice: raw, mmr };
 }
 
@@ -638,7 +637,9 @@ export function calculateSmartPositionSizing(params: {
   const safeSlFrac = Math.max(0.0005, slDistancePct / 100);
 
   const effLeverage = marketMode === 'spot' ? 1 : Math.max(1, Math.min(125, leverage));
-  const notionalUsd = dollarRiskUsd / safeSlFrac;
+  const rawNotionalUsd = dollarRiskUsd / safeSlFrac;
+  const notionalUsd =
+    marketMode === 'spot' ? Math.min(safeEquity, rawNotionalUsd) : rawNotionalUsd;
   const coinQty = entryPrice > 0 ? notionalUsd / entryPrice : 0;
   const requiredMarginUsd = notionalUsd / effLeverage;
 

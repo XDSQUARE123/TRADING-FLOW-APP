@@ -1,0 +1,56 @@
+{
+  "schemaVersion": "1.0",
+  "id": "sniper-stoch-ema200-1h-futures",
+  "name": "Sniper Stoch RSI + EMA200 (1h Futures)",
+  "description": "USD-M Futures 1h Stochastic RSI (<=20 Long / >=80 Short) filtered by EMA 50/200 macro trend on low MIN_NOTIONAL liquid pairs at 5x Isolated.",
+  "author": "DepthFlow Quant",
+  "tags": ["FUTURES", "STOCH_RSI", "EMA200", "1H"],
+  "marketMode": "futures",
+  "universeMode": "CUSTOM_LIST",
+  "symbols": ["SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "ADAUSDT", "SUIUSDT"],
+  "topVolumeLimit": 6,
+  "timeframe": "1h",
+  "htfTimeframe": "4h",
+  "directionMode": "BOTH",
+  "longEntry": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sn1h-l-ema", "metric": "EMA_50_VS_200_PCT", "comparator": ">", "value": 0, "enabled": true },
+      { "id": "sn1h-l-k", "metric": "STOCH_RSI_K", "comparator": "<=", "value": 20, "enabled": true },
+      { "id": "sn1h-l-d", "metric": "STOCH_RSI_D", "comparator": "<=", "value": 25, "enabled": true }
+    ]
+  },
+  "shortEntry": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sn1h-s-ema", "metric": "EMA_50_VS_200_PCT", "comparator": "<", "value": 0, "enabled": true },
+      { "id": "sn1h-s-k", "metric": "STOCH_RSI_K", "comparator": ">=", "value": 80, "enabled": true },
+      { "id": "sn1h-s-d", "metric": "STOCH_RSI_D", "comparator": ">=", "value": 75, "enabled": true }
+    ]
+  },
+  "execution": {
+    "style": "INTRADAY",
+    "orderType": "LIMIT",
+    "entryPullbackPct": 0.08,
+    "stopLossMode": "ATR_MULT",
+    "stopLossValue": 1.5,
+    "tp1RR": 1.5,
+    "tp2RR": 2.5,
+    "tp3RR": 4.0,
+    "tpSplits": [40, 35, 25],
+    "autoBreakevenOnTp1": true,
+    "trailingStopCallbackPct": 0.6
+  },
+  "risk": {
+    "startingCapitalUsd": 100,
+    "riskPerTradePct": 1.5,
+    "leverage": 5,
+    "marginMode": "ISOLATED",
+    "maxConcurrentTrades": 2,
+    "cooldownSec": 1800,
+    "autoPaperTrade": true
+  },
+  "attachedMoneyPlanId": null,
+  "createdAt": 1765311600000,
+  "updatedAt": 1765311600000
+}

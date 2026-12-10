@@ -3,6 +3,8 @@ import type {
   CandleBar,
   IndicatorReading,
   KeyLevelZone,
+  MarketRegimeInfo,
+  MarketRegimeType,
   SignalVerdict,
   TechnicalAnalysisReport,
   TimeframeTrend,
@@ -29,6 +31,19 @@ export interface MacdPoint {
   macd: number;
   signal: number;
   histogram: number;
+}
+
+export interface AdxPoint {
+  time: number;
+  adx: number;
+  plusDi: number;
+  minusDi: number;
+}
+
+export interface StochRsiPoint {
+  time: number;
+  k: number;
+  d: number;
 }
 
 /**
@@ -164,7 +179,7 @@ export function computeMACDSeries(
   slowPeriod = 26,
   signalPeriod = 9
 ): MacdPoint[] {
-  if (candles.length < slowPeriod + signalPeriod) return [];
+  if (candles.length < slowPeriod + signalPeriod - 1) return [];
   const closes = candles.map((c) => c.close);
   const fast = computeEMAValues(closes, fastPeriod);
   const slow = computeEMAValues(closes, slowPeriod);
@@ -239,19 +254,108 @@ export function computeBollingerSeries(
 }
 
 /**
- * Session / rolling cumulative VWAP using typical price (H+L+C)/3.
+ * Session VWAP using typical price (H+L+C)/3, resetting at UTC 00:00 daily session boundary
+ * to match TradingView Session VWAP.
  */
 export function computeVWAPSeries(candles: CandleBar[]): SeriesPoint[] {
   const out: SeriesPoint[] = [];
   let cumPV = 0;
   let cumVol = 0;
+  let currentDayKey: number | null = null;
 
   for (const c of candles) {
+    const timeSec = c.time > 1e11 ? Math.floor(c.time / 1000) : c.time;
+    const dayKey = Math.floor(timeSec / 86_400);
+    if (currentDayKey !== null && dayKey !== currentDayKey) {
+      cumPV = 0;
+      cumVol = 0;
+    }
+    currentDayKey = dayKey;
+
     const typical = (c.high + c.low + c.close) / 3;
     cumPV += typical * c.volume;
     cumVol += c.volume;
     const vwap = cumVol > 0 ? cumPV / cumVol : typical;
     out.push({ time: c.time, value: vwap });
+  }
+
+  return out;
+}
+
+export interface SupertrendPoint {
+  time: number;
+  value: number;
+  direction: 1 | -1; // 1 = bullish (green, support below price), -1 = bearish (red, resistance above price)
+}
+
+/**
+ * TradingView-parity Supertrend indicator using Wilder's ATR.
+ */
+export function computeSupertrendSeries(
+  candles: CandleBar[],
+  period = 10,
+  multiplier = 3
+): SupertrendPoint[] {
+  const atrSeries = computeATRSeries(candles, period);
+  if (atrSeries.length === 0) return [];
+
+  const atrByTime = new Map<number, number>();
+  for (const p of atrSeries) atrByTime.set(p.time, p.value);
+
+  const out: SupertrendPoint[] = [];
+  let prevFinalUpper = 0;
+  let prevFinalLower = 0;
+  let prevDirection: 1 | -1 = 1;
+  let prevClose = 0;
+  let initialized = false;
+
+  for (const c of candles) {
+    const atr = atrByTime.get(c.time);
+    if (atr === undefined) {
+      prevClose = c.close;
+      continue;
+    }
+
+    const hl2 = (c.high + c.low) / 2;
+    const basicUpper = hl2 + multiplier * atr;
+    const basicLower = hl2 - multiplier * atr;
+
+    if (!initialized) {
+      prevFinalUpper = basicUpper;
+      prevFinalLower = basicLower;
+      prevDirection = c.close >= hl2 ? 1 : -1;
+      initialized = true;
+      prevClose = c.close;
+      out.push({
+        time: c.time,
+        value: prevDirection === 1 ? prevFinalLower : prevFinalUpper,
+        direction: prevDirection,
+      });
+      continue;
+    }
+
+    const finalUpper =
+      basicUpper < prevFinalUpper || prevClose > prevFinalUpper ? basicUpper : prevFinalUpper;
+    const finalLower =
+      basicLower > prevFinalLower || prevClose < prevFinalLower ? basicLower : prevFinalLower;
+
+    let direction: 1 | -1 = prevDirection;
+    if (prevDirection === -1 && c.close > finalUpper) {
+      direction = 1;
+    } else if (prevDirection === 1 && c.close < finalLower) {
+      direction = -1;
+    }
+
+    prevFinalUpper = finalUpper;
+    prevFinalLower = finalLower;
+    prevDirection = direction;
+    prevClose = c.close;
+
+    out.push({
+      time: c.time,
+      value: direction === 1 ? finalLower : finalUpper,
+      direction,
+    });
   }
 
   return out;
@@ -278,6 +382,231 @@ export function computeVolumeSpikeRatioNullable(
 
 export function computeVolumeSpikeRatio(candles: CandleBar[], period = 20): number {
   return computeVolumeSpikeRatioNullable(candles, period) ?? 1;
+}
+
+/**
+ * Wilder-smoothed Average Directional Index (ADX 14) with +DI and -DI,
+ * matching TradingView PineScript `ta.dmi(14, 14)`.
+ */
+export function computeADXSeries(candles: CandleBar[], period = 14): AdxPoint[] {
+  if (candles.length < period * 2 || period <= 0) return [];
+
+  const trList: number[] = [];
+  const plusDmList: number[] = [];
+  const minusDmList: number[] = [];
+
+  for (let i = 1; i < candles.length; i++) {
+    const cur = candles[i];
+    const prev = candles[i - 1];
+    const upMove = cur.high - prev.high;
+    const downMove = prev.low - cur.low;
+
+    const plusDm = upMove > downMove && upMove > 0 ? upMove : 0;
+    const minusDm = downMove > upMove && downMove > 0 ? downMove : 0;
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prev.close),
+      Math.abs(cur.low - prev.close)
+    );
+
+    if (!Number.isFinite(tr) || !Number.isFinite(plusDm) || !Number.isFinite(minusDm)) {
+      return [];
+    }
+    trList.push(tr);
+    plusDmList.push(plusDm);
+    minusDmList.push(minusDm);
+  }
+
+  if (trList.length < period * 2 - 1) return [];
+
+  let smoothTr = 0;
+  let smoothPlusDm = 0;
+  let smoothMinusDm = 0;
+  for (let i = 0; i < period; i++) {
+    smoothTr += trList[i];
+    smoothPlusDm += plusDmList[i];
+    smoothMinusDm += minusDmList[i];
+  }
+
+  const dxValues: Array<{ time: number; dx: number; plusDi: number; minusDi: number }> = [];
+
+  const pushDx = (candleIdx: number, trVal: number, pDm: number, mDm: number) => {
+    const plusDi = trVal > 0 ? (100 * pDm) / trVal : 0;
+    const minusDi = trVal > 0 ? (100 * mDm) / trVal : 0;
+    const diSum = plusDi + minusDi;
+    const dx = diSum > 0 ? (100 * Math.abs(plusDi - minusDi)) / diSum : 0;
+    dxValues.push({ time: candles[candleIdx].time, dx, plusDi, minusDi });
+  };
+
+  // trList[period - 1] corresponds to candles[period]
+  pushDx(period, smoothTr, smoothPlusDm, smoothMinusDm);
+
+  for (let i = period; i < trList.length; i++) {
+    smoothTr = smoothTr - smoothTr / period + trList[i];
+    smoothPlusDm = smoothPlusDm - smoothPlusDm / period + plusDmList[i];
+    smoothMinusDm = smoothMinusDm - smoothMinusDm / period + minusDmList[i];
+    pushDx(i + 1, smoothTr, smoothPlusDm, smoothMinusDm);
+  }
+
+  if (dxValues.length < period) return [];
+
+  let dxSum = 0;
+  for (let i = 0; i < period; i++) {
+    dxSum += dxValues[i].dx;
+  }
+  let adx = dxSum / period;
+
+  const out: AdxPoint[] = [
+    {
+      time: dxValues[period - 1].time,
+      adx,
+      plusDi: dxValues[period - 1].plusDi,
+      minusDi: dxValues[period - 1].minusDi,
+    },
+  ];
+
+  for (let i = period; i < dxValues.length; i++) {
+    adx = (adx * (period - 1) + dxValues[i].dx) / period;
+    out.push({
+      time: dxValues[i].time,
+      adx,
+      plusDi: dxValues[i].plusDi,
+      minusDi: dxValues[i].minusDi,
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Classifies current symbol regime from Wilder ADX(14) (+DI/-DI) and Bollinger Bandwidth (20,2):
+ * TRENDING_UP, TRENDING_DOWN, RANGING_CHOP (ADX < 20), or VOLATILITY_SQUEEZE.
+ */
+export function classifyMarketRegime(candles: CandleBar[]): MarketRegimeInfo {
+  const adxSeries = computeADXSeries(candles, 14);
+  const bbSeries = computeBollingerSeries(candles, 20, 2);
+  const latestAdx = adxSeries.at(-1);
+  const latestBb = bbSeries.at(-1);
+
+  const adx14 = latestAdx?.adx ?? 18;
+  const plusDi = latestAdx?.plusDi ?? 20;
+  const minusDi = latestAdx?.minusDi ?? 20;
+  const bbBandwidthPct = latestBb?.bandwidthPct ?? 3.0;
+  const avgBandwidthPct =
+    bbSeries.length > 0
+      ? bbSeries.slice(-20).reduce((acc, b) => acc + b.bandwidthPct, 0) /
+        Math.min(20, bbSeries.length)
+      : bbBandwidthPct;
+
+  const isSqueeze =
+    latestBb !== undefined &&
+    bbBandwidthPct > 0 &&
+    bbBandwidthPct < avgBandwidthPct * 0.78 &&
+    bbBandwidthPct < 2.8 &&
+    adx14 < 25;
+
+  let regime: MarketRegimeType;
+  let label: string;
+  let detail: string;
+
+  if (isSqueeze) {
+    regime = 'VOLATILITY_SQUEEZE';
+    label = 'Volatility Squeeze';
+    detail = `BB width compressed to ${bbBandwidthPct.toFixed(2)}% (avg ${avgBandwidthPct.toFixed(2)}%) · ADX ${adx14.toFixed(1)}`;
+  } else if (adx14 < 20) {
+    regime = 'RANGING_CHOP';
+    label = 'Ranging / Chop';
+    detail = `ADX ${adx14.toFixed(1)} (<20) indicates weak directional trend — breakout & trend trades blocked`;
+  } else if (plusDi >= minusDi) {
+    regime = 'TRENDING_UP';
+    label = adx14 >= 30 ? 'Strong Uptrend' : 'Trending Up';
+    detail = `ADX ${adx14.toFixed(1)} (+DI ${plusDi.toFixed(1)} > -DI ${minusDi.toFixed(1)})`;
+  } else {
+    regime = 'TRENDING_DOWN';
+    label = adx14 >= 30 ? 'Strong Downtrend' : 'Trending Down';
+    detail = `ADX ${adx14.toFixed(1)} (-DI ${minusDi.toFixed(1)} > +DI ${plusDi.toFixed(1)})`;
+  }
+
+  return {
+    regime,
+    adx14,
+    plusDi,
+    minusDi,
+    bbBandwidthPct,
+    avgBandwidthPct,
+    label,
+    detail,
+  };
+}
+
+/**
+ * TradingView-accurate Stochastic RSI:
+ * Wilder RSI(rsiPeriod) -> rolling stochPeriod min/max [0..100] -> SMA(kPeriod) for %K -> SMA(dPeriod) for %D.
+ * Defaults match TradingView (3, 3, 14, 14).
+ */
+export function computeStochRSISeries(
+  candles: CandleBar[],
+  rsiPeriod = 14,
+  stochPeriod = 14,
+  kPeriod = 3,
+  dPeriod = 3
+): StochRsiPoint[] {
+  if (rsiPeriod <= 0 || stochPeriod <= 0 || kPeriod <= 0 || dPeriod <= 0) return [];
+  const rsiSeries = computeRSISeries(candles, rsiPeriod);
+  if (rsiSeries.length < stochPeriod + kPeriod + dPeriod - 2) return [];
+
+  const rawStoch: Array<{ time: number; value: number }> = [];
+  for (let i = stochPeriod - 1; i < rsiSeries.length; i++) {
+    let minRsi = Infinity;
+    let maxRsi = -Infinity;
+    for (let j = i - stochPeriod + 1; j <= i; j++) {
+      const v = rsiSeries[j].value;
+      if (v < minRsi) minRsi = v;
+      if (v > maxRsi) maxRsi = v;
+    }
+    const curRsi = rsiSeries[i].value;
+    const span = maxRsi - minRsi;
+    const stoch =
+      span > 1e-9
+        ? ((curRsi - minRsi) / span) * 100
+        : curRsi >= 70
+          ? 100
+          : curRsi <= 30
+            ? 0
+            : 50;
+    rawStoch.push({
+      time: rsiSeries[i].time,
+      value: Math.max(0, Math.min(100, stoch)),
+    });
+  }
+
+  if (rawStoch.length < kPeriod) return [];
+
+  const kSeries: Array<{ time: number; k: number }> = [];
+  for (let i = kPeriod - 1; i < rawStoch.length; i++) {
+    let sum = 0;
+    for (let j = i - kPeriod + 1; j <= i; j++) {
+      sum += rawStoch[j].value;
+    }
+    kSeries.push({ time: rawStoch[i].time, k: sum / kPeriod });
+  }
+
+  if (kSeries.length < dPeriod) return [];
+
+  const out: StochRsiPoint[] = [];
+  for (let i = dPeriod - 1; i < kSeries.length; i++) {
+    let sum = 0;
+    for (let j = i - dPeriod + 1; j <= i; j++) {
+      sum += kSeries[j].k;
+    }
+    out.push({
+      time: kSeries[i].time,
+      k: kSeries[i].k,
+      d: sum / dPeriod,
+    });
+  }
+
+  return out;
 }
 
 /**

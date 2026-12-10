@@ -1,0 +1,58 @@
+{
+  "schemaVersion": "1.0",
+  "id": "slta-04-master-retest-futures",
+  "name": "SLTA-04 Master Pullback Retest (15m)",
+  "description": "SL Trading Academy 15m Futures pullback retest aligned with 1h HTF trend (EMA 21/50 + EMA 50/200) and Stochastic RSI pullback trigger.",
+  "author": "SL Trading Academy",
+  "tags": ["FUTURES", "RETEST", "SLTA", "15M"],
+  "marketMode": "futures",
+  "universeMode": "CUSTOM_LIST",
+  "symbols": ["SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "ADAUSDT", "SUIUSDT"],
+  "topVolumeLimit": 6,
+  "timeframe": "15m",
+  "htfTimeframe": "1h",
+  "directionMode": "BOTH",
+  "longEntry": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sl4-l-e200", "metric": "EMA_50_VS_200_PCT", "comparator": ">", "value": 0, "enabled": true },
+      { "id": "sl4-l-e2150", "metric": "EMA_21_VS_50_PCT", "comparator": ">", "value": 0.05, "enabled": true },
+      { "id": "sl4-l-stoch", "metric": "STOCH_RSI_K", "comparator": "CROSSES_ABOVE", "value": 25, "enabled": true },
+      { "id": "sl4-l-rsi", "metric": "RSI_14", "comparator": ">=", "value": 45, "enabled": true }
+    ]
+  },
+  "shortEntry": {
+    "logic": "AND",
+    "conditions": [
+      { "id": "sl4-s-e200", "metric": "EMA_50_VS_200_PCT", "comparator": "<", "value": 0, "enabled": true },
+      { "id": "sl4-s-e2150", "metric": "EMA_21_VS_50_PCT", "comparator": "<", "value": -0.05, "enabled": true },
+      { "id": "sl4-s-stoch", "metric": "STOCH_RSI_K", "comparator": "CROSSES_BELOW", "value": 75, "enabled": true },
+      { "id": "sl4-s-rsi", "metric": "RSI_14", "comparator": "<=", "value": 55, "enabled": true }
+    ]
+  },
+  "execution": {
+    "style": "INTRADAY",
+    "orderType": "LIMIT",
+    "entryPullbackPct": 0.08,
+    "stopLossMode": "ATR_MULT",
+    "stopLossValue": 1.5,
+    "tp1RR": 1.6,
+    "tp2RR": 2.6,
+    "tp3RR": 4.0,
+    "tpSplits": [40, 35, 25],
+    "autoBreakevenOnTp1": true,
+    "trailingStopCallbackPct": 0.5
+  },
+  "risk": {
+    "startingCapitalUsd": 100,
+    "riskPerTradePct": 1.5,
+    "leverage": 5,
+    "marginMode": "ISOLATED",
+    "maxConcurrentTrades": 2,
+    "cooldownSec": 900,
+    "autoPaperTrade": true
+  },
+  "attachedMoneyPlanId": null,
+  "createdAt": 1765311600000,
+  "updatedAt": 1765311600000
+}

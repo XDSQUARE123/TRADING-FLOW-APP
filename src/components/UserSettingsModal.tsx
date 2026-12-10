@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
+  Bot,
   CheckCircle2,
   CloudUpload,
   Download,
@@ -19,18 +20,25 @@ import {
 } from 'lucide-react';
 import type { MarketMode } from '../types/market';
 import {
+  apiDeleteAiKey,
   apiDeleteBinanceKeys,
   apiSaveBinanceKeys,
   apiTestBinanceConnection,
+  apiUpdateAiConfig,
   apiUpdateProfile,
+  type AiAgentConfigStatus,
   type AuthUser,
   type BinanceKeyStatus,
   type UserPreferences,
 } from '../services/apiClient';
+import {
+  CURATED_GEMINI_MODELS,
+  type GeminiModelGroup,
+} from '../constants/geminiModels';
 import { playSignalChime } from '../utils/sound';
 import { useTheme } from '../hooks/useTheme';
 
-type SettingsTab = 'profile' | 'binance' | 'preferences' | 'install';
+type SettingsTab = 'profile' | 'binance' | 'ai' | 'preferences' | 'install';
 
 interface UserSettingsModalProps {
   isOpen: boolean;
@@ -38,10 +46,12 @@ interface UserSettingsModalProps {
   user: AuthUser;
   preferences: UserPreferences;
   binanceKey: BinanceKeyStatus;
+  aiConfig: AiAgentConfigStatus;
   usingLocalFallback: boolean;
   isStandalonePwa: boolean;
   onClose: () => void;
   onRefreshSession: () => Promise<void>;
+  onRefreshAiConfig: () => Promise<void>;
   onUpdatePreferences: (patch: Partial<UserPreferences>) => Promise<void>;
   onSyncStrategiesCloud: () => Promise<void>;
   onOpenInstallGuide: () => void;
@@ -54,10 +64,12 @@ export function UserSettingsModal({
   user,
   preferences,
   binanceKey,
+  aiConfig,
   usingLocalFallback,
   isStandalonePwa,
   onClose,
   onRefreshSession,
+  onRefreshAiConfig,
   onUpdatePreferences,
   onSyncStrategiesCloud,
   onOpenInstallGuide,
@@ -87,6 +99,18 @@ export function UserSettingsModal({
     futuresUsdtBalance?: number | null;
   } | null>(null);
 
+  // Gemini AI Vault state
+  const [geminiKeyInput, setGeminiKeyInput] = useState('');
+  const [aiModel, setAiModel] = useState<AiAgentConfigStatus['model']>(aiConfig.model);
+  const [aiEnabled, setAiEnabled] = useState<boolean>(aiConfig.enabled);
+  const [aiPreTradeVeto, setAiPreTradeVeto] = useState<boolean>(aiConfig.preTradeVeto);
+  const [aiAutoDiagnoseLosses, setAiAutoDiagnoseLosses] = useState<boolean>(
+    aiConfig.autoDiagnoseLosses ?? true
+  );
+  const [aiHourlyLimit, setAiHourlyLimit] = useState<number>(aiConfig.hourlyCallLimit);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiMsg, setAiMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
   // Preferences state
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncDone, setSyncDone] = useState(false);
@@ -98,8 +122,14 @@ export function UserSettingsModal({
       setIsTestnet(binanceKey.isTestnet ?? true);
       setProfileMsg(null);
       setKeyMsg(null);
+      setAiModel(aiConfig.model);
+      setAiEnabled(aiConfig.enabled);
+      setAiPreTradeVeto(aiConfig.preTradeVeto);
+      setAiAutoDiagnoseLosses(aiConfig.autoDiagnoseLosses ?? true);
+      setAiHourlyLimit(aiConfig.hourlyCallLimit);
+      setAiMsg(null);
     }
-  }, [isOpen, initialTab, user.name, binanceKey.isTestnet]);
+  }, [isOpen, initialTab, user.name, binanceKey.isTestnet, aiConfig]);
 
   if (!isOpen) return null;
 
@@ -191,6 +221,46 @@ export function UserSettingsModal({
     }
   };
 
+  const handleSaveAiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAiBusy(true);
+    setAiMsg(null);
+    try {
+      const res = await apiUpdateAiConfig({
+        ...(geminiKeyInput.trim() ? { geminiApiKey: geminiKeyInput.trim() } : {}),
+        model: aiModel,
+        enabled: aiEnabled,
+        preTradeVeto: aiPreTradeVeto,
+        autoDiagnoseLosses: aiAutoDiagnoseLosses,
+        hourlyCallLimit: aiHourlyLimit,
+      });
+      if (!res.ok) {
+        setAiMsg({ ok: false, text: res.error || 'Could not save Gemini AI settings.' });
+        return;
+      }
+      setGeminiKeyInput('');
+      await onRefreshAiConfig();
+      setAiMsg({
+        ok: true,
+        text: 'Gemini AI Quant Agent settings saved securely in Cloudflare D1 Vault.',
+      });
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleDeleteAiKey = async () => {
+    setAiBusy(true);
+    setAiMsg(null);
+    try {
+      await apiDeleteAiKey();
+      await onRefreshAiConfig();
+      setAiMsg({ ok: true, text: 'Gemini API key permanently wiped from D1 Vault.' });
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -222,18 +292,59 @@ export function UserSettingsModal({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 border-b border-slate-200 dark:border-white/[0.06] bg-slate-50 dark:bg-[#101219] p-2">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1 border-b border-slate-200 dark:border-white/[0.06] bg-slate-50 dark:bg-[#101219] p-2">
           {(
             [
               { id: 'profile', label: 'Profile & Security', icon: User },
               { id: 'binance', label: 'Binance API', icon: KeyRound },
+              { id: 'ai', label: 'Gemini AI', icon: Bot },
               { id: 'preferences', label: 'Preferences', icon: Sliders },
               { id: 'install', label: 'Install App', icon: Download },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
-            return (
+            const handleSaveAiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAiBusy(true);
+    setAiMsg(null);
+    try {
+      const res = await apiUpdateAiConfig({
+        ...(geminiKeyInput.trim() ? { geminiApiKey: geminiKeyInput.trim() } : {}),
+        model: aiModel,
+        enabled: aiEnabled,
+        preTradeVeto: aiPreTradeVeto,
+        autoDiagnoseLosses: aiAutoDiagnoseLosses,
+        hourlyCallLimit: aiHourlyLimit,
+      });
+      if (!res.ok) {
+        setAiMsg({ ok: false, text: res.error || 'Could not save Gemini AI settings.' });
+        return;
+      }
+      setGeminiKeyInput('');
+      await onRefreshAiConfig();
+      setAiMsg({
+        ok: true,
+        text: 'Gemini AI Quant Agent settings saved securely in Cloudflare D1 Vault.',
+      });
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleDeleteAiKey = async () => {
+    setAiBusy(true);
+    setAiMsg(null);
+    try {
+      await apiDeleteAiKey();
+      await onRefreshAiConfig();
+      setAiMsg({ ok: true, text: 'Gemini API key permanently wiped from D1 Vault.' });
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  return (
               <button
                 key={item.id}
                 type="button"
@@ -537,6 +648,189 @@ export function UserSettingsModal({
                 </div>
               </form>
             </div>
+          )}
+
+          {tab === 'ai' && (
+            <form onSubmit={handleSaveAiConfig} className="space-y-4">
+              <div className="flex items-start gap-2.5 rounded-xl border border-blue-500/35 bg-blue-500/10 p-3.5 text-xs text-blue-900 dark:text-blue-100">
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#4B7BFF]" />
+                <div>
+                  <strong>Zero-Trust Gemini Free API Vault:</strong> Your Gemini API key is
+                  encrypted with AES-256-GCM (fresh random IV per write) inside Cloudflare D1 and
+                  sent strictly via <code>x-goog-api-key</code> server-side. Never stored in{' '}
+                  <code>localStorage</code>.
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#12141D] p-3.5 text-xs">
+                <div>
+                  <div className="font-bold text-slate-900 dark:text-white">
+                    Vault Status:{' '}
+                    {aiConfig.hasKey ? `Connected (${aiConfig.maskedKey})` : 'No Key Saved'}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500 dark:text-[#848899] mt-0.5">
+                    {aiHourlyLimit <= 0
+                      ? `Unlimited Calls Active · ${aiConfig.callsUsedLastHour} calls in last hour`
+                      : `Hourly Cap: ${aiConfig.callsUsedLastHour} / ${aiHourlyLimit} calls used`}
+                  </div>
+                </div>
+                {aiConfig.hasKey && (
+                  <button
+                    type="button"
+                    disabled={aiBusy}
+                    onClick={() => void handleDeleteAiKey()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-200 hover:bg-rose-500/25"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Delete Key</span>
+                  </button>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-[#D6DAE6] mb-1.5">
+                  Gemini API Key (leave blank to keep existing)
+                </label>
+                <input
+                  type="password"
+                  value={geminiKeyInput}
+                  onChange={(e) => setGeminiKeyInput(e.target.value)}
+                  placeholder={aiConfig.hasKey ? '•••••••••••••••••••• (saved in vault)' : 'AIza...'}
+                  className="h-11 w-full rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#12141D] px-3.5 font-mono text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-[#5F6477] focus:border-[#4B7BFF] focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-[#D6DAE6] mb-1.5">
+                    Gemini Model
+                  </label>
+                  <select
+                    value={aiModel}
+                    onChange={(e) => setAiModel(e.target.value)}
+                    className="h-11 w-full rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#12141D] px-3 text-xs text-slate-900 dark:text-white focus:border-[#4B7BFF] focus:outline-none"
+                  >
+                    {(
+                      [
+                        'Gemini 4 (Flagship)',
+                        'Gemini 3 (Flash & Lite)',
+                        'Legacy Active',
+                      ] as GeminiModelGroup[]
+                    ).map((groupName) => (
+                      <optgroup key={groupName} label={groupName}>
+                        {CURATED_GEMINI_MODELS.filter((m) => m.group === groupName).map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label} [{m.tierBadge}] — {m.description}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 dark:text-[#D6DAE6] mb-1.5 cursor-pointer">
+                    <span>Unlimited Calls (Default)</span>
+                    <input
+                      type="checkbox"
+                      checked={aiHourlyLimit <= 0}
+                      onChange={(e) => setAiHourlyLimit(e.target.checked ? 0 : 15)}
+                      className="h-4 w-4 accent-[#4B7BFF]"
+                    />
+                  </label>
+                  {aiHourlyLimit > 0 ? (
+                    <div className="space-y-1">
+                      <div className="flex justify-between font-mono text-[11px] text-slate-500 dark:text-[#848899]">
+                        <span>Optional Hourly Cap</span>
+                        <span>{aiHourlyLimit} / hr</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={5}
+                        max={60}
+                        step={1}
+                        value={aiHourlyLimit}
+                        onChange={(e) => setAiHourlyLimit(Number(e.target.value))}
+                        className="w-full accent-[#4B7BFF]"
+                      />
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
+                      No artificial hourly block — paid &amp; free keys run freely.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#12141D] p-3 text-xs cursor-pointer">
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white">Master AI Agent</div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#848899]">
+                      Enable Copilot, Optimizer &amp; Proxy
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={aiEnabled}
+                    onChange={(e) => setAiEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-[#4B7BFF]"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#12141D] p-3 text-xs cursor-pointer">
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white">Pre-Trade Veto</div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#848899]">
+                      Screen A+ setups before entry
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={aiPreTradeVeto}
+                    onChange={(e) => setAiPreTradeVeto(e.target.checked)}
+                    className="h-4 w-4 accent-[#4B7BFF]"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#12141D] p-3 text-xs cursor-pointer">
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white">Auto-Diagnose Losses</div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#848899]">
+                      Auto-autopsy &amp; learn from losses
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={aiAutoDiagnoseLosses}
+                    onChange={(e) => setAiAutoDiagnoseLosses(e.target.checked)}
+                    className="h-4 w-4 accent-[#4B7BFF]"
+                  />
+                </label>
+              </div>
+
+              {aiMsg && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                    aiMsg.ok
+                      ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-800 dark:text-emerald-200'
+                      : 'border-rose-500/40 bg-rose-500/12 text-rose-800 dark:text-rose-200'
+                  }`}
+                >
+                  {aiMsg.text}
+                </div>
+              )}
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="submit"
+                  disabled={aiBusy}
+                  className="min-h-[42px] rounded-xl bg-[#4B7BFF] px-5 py-2 text-xs font-bold text-white hover:bg-[#3B6BEF] disabled:opacity-50"
+                >
+                  {aiBusy ? 'Saving...' : 'Save Gemini AI Config'}
+                </button>
+              </div>
+            </form>
           )}
 
           {tab === 'preferences' && (

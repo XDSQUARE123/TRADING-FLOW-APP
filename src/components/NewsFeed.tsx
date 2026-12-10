@@ -27,6 +27,18 @@ function getSentimentBadgeClass(sentiment: NewsSentiment): string {
   }
 }
 
+function sanitizeExternalUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return '#';
+}
+
 export function NewsFeed({
   selectedSymbol,
   articles,
@@ -190,7 +202,7 @@ export function NewsFeed({
           {visibleArticles.slice(0, 30).map((article) => (
             <a
               key={article.id}
-              href={article.url}
+              href={sanitizeExternalUrl(article.url)}
               target="_blank"
               rel="noopener noreferrer"
               className="group glass-surface flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 dark:border-white/[0.06] p-4 transition-all duration-150 hover:border-[#4B7BFF]/55 hover:bg-blue-50/40 dark:hover:bg-[#191C27] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4B7BFF]"

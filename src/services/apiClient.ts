@@ -1,5 +1,10 @@
 import type { LiveExecutionPayload, MarketMode } from '../types/market';
 import type { StrategyConfig } from '../types/strategy';
+import {
+  CURATED_GEMINI_MODELS,
+  DEFAULT_GEMINI_MODEL,
+  type GeminiModelCatalogEntry,
+} from '../constants/geminiModels';
 
 export interface AuthUser {
   id: string;
@@ -90,31 +95,7 @@ async function browserHashPassword(password: string, saltHex?: string): Promise<
   return { hash: toHex(new Uint8Array(bits)), salt: toHex(saltBytes) };
 }
 
-async function deriveLocalVaultKey(userId: string): Promise<CryptoKey> {
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(`depthflow-local-vault:${userId}`)
-  );
-  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-}
-
-function toB64(bytes: Uint8Array): string {
-  let bin = '';
-  bytes.forEach((b) => (bin += String.fromCharCode(b)));
-  return btoa(bin);
-}
-
-function fromB64(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function maskKey(k: string): string {
-  const c = k.trim();
-  return c.length <= 8 ? '****' : `${c.slice(0, 4)}...${c.slice(-4)}`;
-}
+const IS_DEV_MODE = Boolean(import.meta.env && import.meta.env.DEV);
 
 let workerBackendDetected: boolean | null = null;
 
@@ -123,7 +104,9 @@ async function tryWorkerFetch<T>(
   init?: RequestInit
 ): Promise<{ workerHandled: true; status: number; data: T } | { workerHandled: false }> {
   if (workerBackendDetected === false) {
-    return { workerHandled: false };
+    return IS_DEV_MODE
+      ? { workerHandled: false }
+      : { workerHandled: true, status: 503, data: { ok: false, error: 'Backend API unavailable.' } as unknown as T };
   }
   try {
     const res = await fetch(path, {
@@ -138,18 +121,24 @@ async function tryWorkerFetch<T>(
     // In pure Vite dev without Wrangler, /api/* returns index.html (text/html) or 404/503 D1_NOT_BOUND
     if (!contentType.includes('application/json')) {
       workerBackendDetected = false;
-      return { workerHandled: false };
+      return IS_DEV_MODE
+        ? { workerHandled: false }
+        : { workerHandled: true, status: 503, data: { ok: false, error: 'Backend API unavailable.' } as unknown as T };
     }
     const json = (await res.json()) as T & { code?: string };
     if (res.status === 503 && json?.code === 'D1_NOT_BOUND') {
       workerBackendDetected = false;
-      return { workerHandled: false };
+      return IS_DEV_MODE
+        ? { workerHandled: false }
+        : { workerHandled: true, status: 503, data: json };
     }
     workerBackendDetected = true;
     return { workerHandled: true, status: res.status, data: json };
   } catch {
     workerBackendDetected = false;
-    return { workerHandled: false };
+    return IS_DEV_MODE
+      ? { workerHandled: false }
+      : { workerHandled: true, status: 503, data: { ok: false, error: 'Network error reaching backend API.' } as unknown as T };
   }
 }
 
@@ -195,29 +184,13 @@ export async function apiGetSession(): Promise<SessionSnapshot> {
     };
   }
 
-  let maskedApiKey: string | null = null;
-  if (rec.apiKeyEnc && rec.iv) {
-    try {
-      const aes = await deriveLocalVaultKey(rec.id);
-      const [ivK] = rec.iv.split(':');
-      const pt = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: fromB64(ivK) as BufferSource },
-        aes,
-        fromB64(rec.apiKeyEnc) as BufferSource
-      );
-      maskedApiKey = maskKey(new TextDecoder().decode(pt));
-    } catch {
-      maskedApiKey = null;
-    }
-  }
-
   return {
     authenticated: true,
     user: { id: rec.id, email: rec.email, name: rec.name, createdAt: rec.createdAt },
     settings: rec.settings,
     binanceKey: {
-      connected: Boolean(maskedApiKey),
-      maskedApiKey,
+      connected: false,
+      maskedApiKey: null,
       isTestnet: rec.isTestnet,
       updatedAt: rec.keyUpdatedAt,
     },
@@ -400,44 +373,10 @@ export async function apiSaveBinanceKeys(params: {
   });
   if (worker.workerHandled) return worker.data;
 
-  if (params.apiKey.trim().length < 12 || params.apiSecret.trim().length < 12) {
-    return { ok: false, error: 'Please provide valid Binance API Key and Secret strings.' };
-  }
-  const uid = localStorage.getItem(LOCAL_SESSION_KEY);
-  const db = readLocalDb();
-  const rec = Object.values(db).find((u) => u.id === uid);
-  if (!rec) return { ok: false, error: 'Please sign in first.' };
-
-  const aes = await deriveLocalVaultKey(rec.id);
-  const ivK = crypto.getRandomValues(new Uint8Array(12));
-  const ivS = crypto.getRandomValues(new Uint8Array(12));
-  const enc = new TextEncoder();
-  const ctK = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: ivK },
-    aes,
-    enc.encode(params.apiKey.trim())
-  );
-  const ctS = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: ivS },
-    aes,
-    enc.encode(params.apiSecret.trim())
-  );
-  rec.apiKeyEnc = toB64(new Uint8Array(ctK));
-  rec.apiSecretEnc = toB64(new Uint8Array(ctS));
-  rec.iv = `${toB64(ivK)}:${toB64(ivS)}`;
-  rec.isTestnet = params.isTestnet;
-  rec.keyUpdatedAt = Date.now();
-  db[rec.email] = rec;
-  writeLocalDb(db);
-
   return {
-    ok: true,
-    binanceKey: {
-      connected: true,
-      maskedApiKey: maskKey(params.apiKey),
-      isTestnet: params.isTestnet,
-      updatedAt: rec.keyUpdatedAt,
-    },
+    ok: false,
+    error:
+      'Cloudflare Worker/D1 backend is required to store Binance API keys securely. API secrets are never stored in localStorage.',
   };
 }
 
@@ -484,6 +423,306 @@ export async function apiTestBinanceConnection(): Promise<{
     ok: false,
     error:
       'Pure Vite preview mode detected (Cloudflare Worker signer offline). Run `npx wrangler pages dev dist` or deploy to Cloudflare Pages to execute server-signed Binance API calls without exposing secrets to CORS.',
+  };
+}
+
+export interface AiAgentConfigStatus {
+  hasKey: boolean;
+  maskedKey: string | null;
+  model: string;
+  enabled: boolean;
+  preTradeVeto: boolean;
+  autoOptimizeInterval: number;
+  hourlyCallLimit: number;
+  autoDiagnoseLosses: boolean;
+  callsUsedLastHour: number;
+}
+
+export interface AiLearnedLesson {
+  id: string;
+  sourceTradeId: string | null;
+  symbol: string | null;
+  marketMode: string | null;
+  category: string | null;
+  lessonText: string;
+  rootCause: string | null;
+  confidence: number;
+  timesValidated: number;
+  pinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AiAgentLogItem {
+  id: string;
+  action: 'pre_trade_veto' | 'optimize_strategy' | 'copilot_chat' | string;
+  symbol: string | null;
+  decision: string | null;
+  summary: string | null;
+  payload: Record<string, unknown> | null;
+  createdAt: number;
+}
+
+const DEFAULT_AI_CONFIG: AiAgentConfigStatus = {
+  hasKey: false,
+  maskedKey: null,
+  model: DEFAULT_GEMINI_MODEL,
+  enabled: false,
+  preTradeVeto: false,
+  autoOptimizeInterval: 10,
+  hourlyCallLimit: 0,
+  autoDiagnoseLosses: true,
+  callsUsedLastHour: 0,
+};
+
+const DEV_AI_CONFIG_KEY = 'depthflow_dev_ai_config_meta_v1';
+
+export async function apiGetAiConfig(): Promise<{
+  ok: boolean;
+  config: AiAgentConfigStatus;
+  usingLocalFallback?: boolean;
+}> {
+  const worker = await tryWorkerFetch<{ ok: boolean } & AiAgentConfigStatus>('/api/ai/config', {
+    method: 'GET',
+  });
+  if (worker.workerHandled) {
+    return {
+      ok: Boolean(worker.data.ok),
+      config: {
+        hasKey: Boolean(worker.data.hasKey),
+        maskedKey: worker.data.maskedKey ?? null,
+        model: worker.data.model ?? DEFAULT_GEMINI_MODEL,
+        enabled: Boolean(worker.data.enabled),
+        preTradeVeto: Boolean(worker.data.preTradeVeto),
+        autoOptimizeInterval: Number(worker.data.autoOptimizeInterval ?? 10),
+        hourlyCallLimit: Number(worker.data.hourlyCallLimit ?? 0),
+        autoDiagnoseLosses:
+          worker.data.autoDiagnoseLosses === undefined ? true : Boolean(worker.data.autoDiagnoseLosses),
+        callsUsedLastHour: Number(worker.data.callsUsedLastHour ?? 0),
+      },
+      usingLocalFallback: false,
+    };
+  }
+
+  if (IS_DEV_MODE) {
+    try {
+      const raw = localStorage.getItem(DEV_AI_CONFIG_KEY);
+      if (raw) {
+        return {
+          ok: true,
+          config: { ...DEFAULT_AI_CONFIG, ...(JSON.parse(raw) as Partial<AiAgentConfigStatus>) },
+          usingLocalFallback: true,
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { ok: true, config: DEFAULT_AI_CONFIG, usingLocalFallback: IS_DEV_MODE };
+}
+
+export async function apiUpdateAiConfig(patch: {
+  geminiApiKey?: string;
+  model?: AiAgentConfigStatus['model'];
+  enabled?: boolean;
+  preTradeVeto?: boolean;
+  autoOptimizeInterval?: number;
+  hourlyCallLimit?: number;
+  autoDiagnoseLosses?: boolean;
+}): Promise<{ ok: boolean; error?: string; config?: AiAgentConfigStatus }> {
+  const worker = await tryWorkerFetch<{
+    ok: boolean;
+    error?: string;
+    config?: AiAgentConfigStatus;
+  }>('/api/ai/config', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  if (worker.workerHandled) return worker.data;
+
+  if (IS_DEV_MODE) {
+    if (patch.geminiApiKey && patch.geminiApiKey.trim().length > 0) {
+      return {
+        ok: false,
+        error:
+          'Cloudflare Worker/D1 backend is required to encrypt and store your Gemini API key. Keys are never stored in localStorage.',
+      };
+    }
+    const prev = (await apiGetAiConfig()).config;
+    const next: AiAgentConfigStatus = {
+      ...prev,
+      model: patch.model ?? prev.model,
+      enabled: patch.enabled ?? prev.enabled,
+      preTradeVeto: patch.preTradeVeto ?? prev.preTradeVeto,
+      autoOptimizeInterval: patch.autoOptimizeInterval ?? prev.autoOptimizeInterval,
+      hourlyCallLimit: patch.hourlyCallLimit ?? prev.hourlyCallLimit,
+      autoDiagnoseLosses: patch.autoDiagnoseLosses ?? prev.autoDiagnoseLosses,
+    };
+    try {
+      localStorage.setItem(DEV_AI_CONFIG_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    return { ok: true, config: next };
+  }
+
+  return { ok: false, error: 'Backend API unavailable.' };
+}
+
+export async function apiDeleteAiKey(): Promise<{ ok: boolean; error?: string }> {
+  const worker = await tryWorkerFetch<{ ok: boolean; error?: string }>('/api/ai/key', {
+    method: 'DELETE',
+  });
+  if (worker.workerHandled) return worker.data;
+  return { ok: true };
+}
+
+export async function apiGetAiLogs(): Promise<AiAgentLogItem[]> {
+  const worker = await tryWorkerFetch<{ ok: boolean; logs?: AiAgentLogItem[] }>('/api/ai/logs', {
+    method: 'GET',
+  });
+  if (worker.workerHandled && Array.isArray(worker.data.logs)) {
+    return worker.data.logs;
+  }
+  return [];
+}
+
+export async function apiGetAiModels(forceRefresh = false): Promise<{
+  ok: boolean;
+  source: 'live' | 'curated';
+  models: GeminiModelCatalogEntry[];
+}> {
+  const path = forceRefresh ? '/api/ai/models?refresh=1' : '/api/ai/models';
+  const worker = await tryWorkerFetch<{
+    ok: boolean;
+    source?: 'live' | 'curated';
+    models?: GeminiModelCatalogEntry[];
+  }>(path, { method: 'GET' });
+  if (worker.workerHandled && Array.isArray(worker.data.models) && worker.data.models.length > 0) {
+    return {
+      ok: Boolean(worker.data.ok),
+      source: worker.data.source ?? 'live',
+      models: worker.data.models,
+    };
+  }
+  return {
+    ok: true,
+    source: 'curated',
+    models: CURATED_GEMINI_MODELS,
+  };
+}
+
+export async function apiGetAiBrainState(): Promise<{
+  ok: boolean;
+  state: Record<string, unknown> | null;
+  totalTradesLearned: number;
+  version: number;
+}> {
+  const worker = await tryWorkerFetch<{
+    ok: boolean;
+    state?: Record<string, unknown> | null;
+    totalTradesLearned?: number;
+    version?: number;
+  }>('/api/ai/brain-state', { method: 'GET' });
+  if (worker.workerHandled) {
+    return {
+      ok: Boolean(worker.data.ok),
+      state: worker.data.state ?? null,
+      totalTradesLearned: Number(worker.data.totalTradesLearned ?? 0),
+      version: Number(worker.data.version ?? 1),
+    };
+  }
+  return { ok: true, state: null, totalTradesLearned: 0, version: 1 };
+}
+
+export async function apiSaveAiBrainState(params: {
+  state: Record<string, unknown>;
+  totalTradesLearned: number;
+  version: number;
+}): Promise<boolean> {
+  const worker = await tryWorkerFetch<{ ok: boolean }>('/api/ai/brain-state', {
+    method: 'PUT',
+    body: JSON.stringify(params),
+  });
+  return worker.workerHandled ? Boolean(worker.data.ok) : false;
+}
+
+export async function apiGetAiLessons(): Promise<AiLearnedLesson[]> {
+  const worker = await tryWorkerFetch<{ ok: boolean; lessons?: AiLearnedLesson[] }>(
+    '/api/ai/lessons',
+    { method: 'GET' }
+  );
+  if (worker.workerHandled && Array.isArray(worker.data.lessons)) {
+    return worker.data.lessons;
+  }
+  return [];
+}
+
+export async function apiTogglePinAiLesson(id: string, pinned: boolean): Promise<boolean> {
+  const worker = await tryWorkerFetch<{ ok: boolean }>(`/api/ai/lessons/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ pinned }),
+  });
+  return worker.workerHandled ? Boolean(worker.data.ok) : false;
+}
+
+export async function apiDeleteAiLesson(id: string): Promise<boolean> {
+  const worker = await tryWorkerFetch<{ ok: boolean }>(`/api/ai/lessons/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  return worker.workerHandled ? Boolean(worker.data.ok) : false;
+}
+
+export async function apiInvokeAiAgent(payload: {
+  action: 'pre_trade_veto' | 'optimize_strategy' | 'copilot_chat' | 'trade_autopsy';
+  symbol?: string;
+  marketMode?: string;
+  side?: string;
+  tradeId?: string;
+  candleCloseTime?: number | string;
+  systemInstruction?: string;
+  prompt: string;
+  contents?: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  modelOverride?: string;
+  autoFallback?: boolean;
+}): Promise<{
+  ok: boolean;
+  code?: string;
+  error?: string;
+  modelUsed?: string;
+  usedFallback?: boolean;
+  deduplicated?: boolean;
+  text?: string;
+  data?: Record<string, unknown> | null;
+  logId?: string;
+  cached?: boolean;
+  callsUsedLastHour?: number;
+  hourlyCallLimit?: number;
+}> {
+  const worker = await tryWorkerFetch<{
+    ok: boolean;
+    code?: string;
+    error?: string;
+    modelUsed?: string;
+    usedFallback?: boolean;
+    deduplicated?: boolean;
+    text?: string;
+    data?: Record<string, unknown> | null;
+    logId?: string;
+    cached?: boolean;
+    callsUsedLastHour?: number;
+    hourlyCallLimit?: number;
+  }>('/api/ai/agent', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (worker.workerHandled) return worker.data;
+
+  return {
+    ok: false,
+    code: 'WORKER_OFFLINE',
+    error: 'Cloudflare Worker /api/ai/agent is offline in pure Vite dev mode.',
   };
 }
 

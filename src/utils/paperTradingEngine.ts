@@ -23,6 +23,10 @@ import {
   getBinanceMaintenanceMarginRate,
 } from './moneyManagement';
 import { stripUsdt } from './format';
+import {
+  extractEntryContextFromSignal,
+  updateTradeExcursion,
+} from '../services/tradePostMortemEngine';
 
 export const DEFAULT_PAPER_SETTINGS: PaperPortfolioSettings = {
   startingBalance: 10_000,
@@ -278,8 +282,9 @@ export function canEnrollSignal(
   signal: FullTradeSignal,
   settings?: PaperPortfolioSettings
 ): boolean {
-  // Never enroll non-tradable Spot Bearish Warnings or any Spot SHORT entry
+  // Never enroll non-tradable Spot Bearish Warnings, Spot SHORT entries, or blocked WAIT cards
   if (signal.isBearishWarning) return false;
+  if (signal.isWaitCard || signal.aPlusStatus === 'BLOCKED') return false;
   if (signal.marketMode === 'spot' && signal.direction === 'SHORT') return false;
 
   if (settings?.circuitBreakerEnabled && settings.circuitBreakerTripped) {
@@ -427,7 +432,7 @@ export function createPaperTradeFromSignal(
     marginUsd = notionalUsd / requestedLev;
   } else if (settings.sizingMode === 'risk_pct') {
     const riskUsd = safeEquity * (Math.max(0.25, Math.min(10, settings.riskPerTradePct)) / 100);
-    notionalUsd = Math.min(safeEquity * requestedLev * 0.12, riskUsd / riskFrac);
+    notionalUsd = Math.min(safeEquity * requestedLev, riskUsd / riskFrac);
     marginUsd = notionalUsd / requestedLev;
   } else {
     marginUsd = Math.min(safeEquity * 0.12, Math.max(25, settings.fixedMarginUsd));
@@ -520,6 +525,14 @@ export function createPaperTradeFromSignal(
     closedAt: null,
     lastCheckedAt: signal.createdAt,
     triggerSnapshot: signal.triggerSnapshot,
+    lane: 'normal',
+    mfePrice: signal.entryPrice,
+    maePrice: signal.entryPrice,
+    mfePct: 0,
+    mfeR: 0,
+    maePct: 0,
+    maeR: 0,
+    entryContext: extractEntryContextFromSignal(signal),
   };
 }
 
@@ -1316,6 +1329,34 @@ export function evaluatePaperTradeTick(
     // Refresh Liquidation Price & Margin Ratio (critical for Cross mode!)
     next = updateFloatingPnl(next, livePrice, crossExtraBufferUsd);
 
+    // Track live MFE / MAE excursion in % and R-multiples
+    const excursion = updateTradeExcursion(next, livePrice);
+    next = {
+      ...next,
+      ...excursion,
+    };
+
+    // Early Breakeven Protection (e.g. Improved Strategy shifts SL to entry + fee/slippage buffer at +0.7R)
+    if (
+      next.earlyBreakevenAtR &&
+      next.earlyBreakevenAtR > 0 &&
+      !next.earlyBreakevenTriggered &&
+      (excursion.mfeR ?? 0) >= next.earlyBreakevenAtR
+    ) {
+      const beBufferPrice = basisEntry * (1 + (isLong ? 1 : -1) * 0.0012);
+      const tightenedSl = isLong
+        ? Math.max(next.currentStopLoss, beBufferPrice)
+        : next.currentStopLoss > 0
+          ? Math.min(next.currentStopLoss, beBufferPrice)
+          : beBufferPrice;
+      next = {
+        ...next,
+        currentStopLoss: tightenedSl,
+        earlyBreakevenTriggered: true,
+        autoBreakevenTriggered: true,
+      };
+    }
+
     // 3A. Liquidation Engine Check (runs BEFORE Stop Loss — if leverage is unsafe, Liquidation fires first!)
     const hitLiq =
       next.liquidationPrice > 0 &&
@@ -1353,10 +1394,17 @@ export function evaluatePaperTradeTick(
       const newExtreme = isLong ? Math.max(prevExtreme, livePrice) : Math.min(prevExtreme, livePrice);
       const dynTrigger = isLong ? newExtreme * (1 - cbFrac) : newExtreme * (1 + cbFrac);
 
+      const syncedTrailSl = isLong
+        ? Math.max(next.currentStopLoss, dynTrigger)
+        : next.currentStopLoss > 0
+          ? Math.min(next.currentStopLoss, dynTrigger)
+          : dynTrigger;
+
       next = {
         ...next,
         trailingExtremePrice: newExtreme,
         trailingStopTriggerPrice: dynTrigger,
+        currentStopLoss: syncedTrailSl,
       };
 
       const trailCheckPx = isLong
@@ -1432,6 +1480,9 @@ export function evaluatePaperTradeTick(
           status = next.autoBreakevenTriggered || netRealized >= 0 ? 'CLOSED_BE' : 'CLOSED_LOSS';
           exitReason = next.autoBreakevenTriggered ? 'TP1 + BE' : 'TP1 + SL';
         }
+      } else if (next.earlyBreakevenTriggered) {
+        status = netRealized > 0.05 ? 'CLOSED_WIN' : 'CLOSED_BE';
+        exitReason = 'EARLY BE PROTECTED';
       }
 
       return {
@@ -1693,10 +1744,28 @@ export function evaluatePortfolioTick(
     if (!livePx || livePx <= 0) return trade;
 
     // Extra buffer available to this Cross position beyond its own initial margin (Futures only)
+    // Exclude this trade's own unrealized PnL & maintenance margin so its liq price doesn't double-count itself.
     const ownInitialMargin = trade.marginUsd * (trade.remainingPct / 100);
+    const basis = trade.avgEntryPrice > 0 ? trade.avgEntryPrice : trade.entryPrice;
+    const ownUnrealized =
+      trade.marketMode === 'futures' && trade.marginMode === 'CROSS' && isActiveTradeStatus(trade.status)
+        ? calcLegPnl(trade.direction, basis, livePx, trade.remainingQty)
+        : 0;
+    const ownActiveNotional =
+      trade.marketMode === 'futures' && trade.marginMode === 'CROSS' && isActiveTradeStatus(trade.status)
+        ? trade.remainingQty * basis
+        : 0;
+    const ownMaint = ownActiveNotional * getBinanceMaintenanceMarginRate(ownActiveNotional);
+    const poolForThisTrade = Math.max(
+      0,
+      walletBalance -
+        isolatedLocked +
+        (crossUnrealizedTotal - ownUnrealized) -
+        (crossMaintTotal - ownMaint)
+    );
     const crossExtraBuffer =
       trade.marketMode === 'futures' && trade.marginMode === 'CROSS'
-        ? Math.max(0, crossSharedPoolUsd - ownInitialMargin)
+        ? Math.max(0, poolForThisTrade - ownInitialMargin)
         : 0;
 
     const next = evaluatePaperTradeTick(
@@ -1779,16 +1848,8 @@ export function reconcileTradeWithCandles(
       } else if (hitTp && !hitSlOrLiq) {
         cur = evaluatePaperTradeTick(cur, favorablePx, barTs, settings);
       } else if (hitSlOrLiq && hitTp) {
-        const distOpenToTp = Math.abs(bar.open - cur.tp1);
-        const distOpenToSl = Math.abs(bar.open - cur.currentStopLoss);
-        if (distOpenToTp < distOpenToSl) {
-          cur = evaluatePaperTradeTick(cur, favorablePx, barTs, settings);
-          if (!isTerminalTradeStatus(cur.status)) {
-            cur = evaluatePaperTradeTick(cur, adversePx, barTs, settings);
-          }
-        } else {
-          cur = evaluatePaperTradeTick(cur, adversePx, barTs, settings);
-        }
+        // Conservative worst-case intrabar assumption: evaluate SL/Liq before TP
+        cur = evaluatePaperTradeTick(cur, adversePx, barTs, settings);
       } else {
         cur = updateFloatingPnl({ ...cur, lastCheckedAt: barTs }, bar.close);
       }
@@ -1908,6 +1969,305 @@ export function cancelPendingPaperTrade(trade: PaperTrade, now: number): PaperTr
     exitReason: 'CANCELED',
     closedAt: now,
     lastCheckedAt: now,
+  };
+}
+
+export interface PaperTradeLevelPatch {
+  entryPrice?: number;
+  stopLoss?: number;
+  tp1?: number;
+  tp2?: number;
+  tp3?: number;
+}
+
+/**
+ * Validates and applies interactive on-chart drag modifications to an active position's
+ * SL / TP1 / TP2 / TP3 levels or a waiting limit order's Entry / SL / TP levels.
+ */
+export function modifyPaperTradeLevels(
+  trade: PaperTrade,
+  patch: PaperTradeLevelPatch,
+  now = Date.now()
+): { ok: boolean; trade: PaperTrade; error?: string } {
+  if (isTerminalTradeStatus(trade.status)) {
+    return { ok: false, trade, error: 'Cannot modify a closed or canceled trade.' };
+  }
+
+  const isWaiting = isWaitingOrderStatus(trade.status);
+  const isLong = trade.direction === 'LONG';
+
+  let nextEntry = trade.entryPrice;
+  let nextAvgEntry = trade.avgEntryPrice > 0 ? trade.avgEntryPrice : trade.entryPrice;
+  let nextInitialQty = trade.initialQty;
+  let nextRemainingQty = trade.remainingQty;
+
+  if (patch.entryPrice !== undefined) {
+    if (!isWaiting) {
+      return { ok: false, trade, error: 'Entry price can only be moved on pending limit orders.' };
+    }
+    if (!Number.isFinite(patch.entryPrice) || patch.entryPrice <= 0) {
+      return { ok: false, trade, error: 'Limit entry price must be positive.' };
+    }
+    nextEntry = patch.entryPrice;
+    nextAvgEntry = patch.entryPrice;
+    nextInitialQty = trade.notionalUsd / nextEntry;
+    nextRemainingQty = nextInitialQty;
+  }
+
+  const refEntry = isWaiting ? nextEntry : nextAvgEntry;
+  const nextSl =
+    patch.stopLoss !== undefined && Number.isFinite(patch.stopLoss) && patch.stopLoss > 0
+      ? patch.stopLoss
+      : trade.currentStopLoss;
+  const nextTp1 =
+    patch.tp1 !== undefined && Number.isFinite(patch.tp1) && patch.tp1 > 0 ? patch.tp1 : trade.tp1;
+  const nextTp2 =
+    patch.tp2 !== undefined && Number.isFinite(patch.tp2) && patch.tp2 > 0 ? patch.tp2 : trade.tp2;
+  const nextTp3 =
+    patch.tp3 !== undefined && Number.isFinite(patch.tp3) && patch.tp3 > 0 ? patch.tp3 : trade.tp3;
+
+  // Validate directional invariants against active/pending price when modifying SL or TPs
+  if (patch.stopLoss !== undefined) {
+    const validSl = isLong ? nextSl < refEntry * 1.5 : nextSl > refEntry * 0.5;
+    if (!validSl || nextSl <= 0) {
+      return { ok: false, trade, error: 'Stop Loss price is invalid.' };
+    }
+    // For active trades, trailing/locking SL in profit is valid; just ensure positive & not absurd
+    if (isWaiting) {
+      const waitingSlOk = isLong ? nextSl < refEntry : nextSl > refEntry;
+      if (!waitingSlOk) {
+        return {
+          ok: false,
+          trade,
+          error: isLong
+            ? 'Pending LONG Stop Loss must stay below entry price.'
+            : 'Pending SHORT Stop Loss must stay above entry price.',
+        };
+      }
+    }
+  }
+
+  if (patch.tp1 !== undefined) {
+    const tpOk = isLong ? nextTp1 > refEntry : nextTp1 < refEntry;
+    if (!tpOk) {
+      return {
+        ok: false,
+        trade,
+        error: isLong
+          ? 'LONG TP1 must remain above entry price.'
+          : 'SHORT TP1 must remain below entry price.',
+      };
+    }
+  }
+
+  if (patch.tp2 !== undefined) {
+    const tpOk = isLong ? nextTp2 > refEntry : nextTp2 < refEntry;
+    if (!tpOk) {
+      return {
+        ok: false,
+        trade,
+        error: isLong
+          ? 'LONG TP2 must remain above entry price.'
+          : 'SHORT TP2 must remain below entry price.',
+      };
+    }
+  }
+
+  if (patch.tp3 !== undefined) {
+    const tpOk = isLong ? nextTp3 > refEntry : nextTp3 < refEntry;
+    if (!tpOk) {
+      return {
+        ok: false,
+        trade,
+        error: isLong
+          ? 'LONG TP3 must remain above entry price.'
+          : 'SHORT TP3 must remain below entry price.',
+      };
+    }
+  }
+
+  // Sync custom Money Plan tpTargets array if present so engine ticks respect dragged TPs
+  const nextTpTargets = trade.tpTargets
+    ? trade.tpTargets.map((step) => {
+        if (step.level === 1 && patch.tp1 !== undefined) return { ...step, price: nextTp1 };
+        if (step.level === 2 && patch.tp2 !== undefined) return { ...step, price: nextTp2 };
+        if (step.level === 3 && patch.tp3 !== undefined) return { ...step, price: nextTp3 };
+        return step;
+      })
+    : undefined;
+
+  const riskPct = refEntry > 0 ? (Math.abs(refEntry - nextSl) / refEntry) * 100 : trade.riskPct;
+  const tp1Pct = refEntry > 0 ? (Math.abs(nextTp1 - refEntry) / refEntry) * 100 : 0;
+  const tp2Pct = refEntry > 0 ? (Math.abs(nextTp2 - refEntry) / refEntry) * 100 : 0;
+  const tp3Pct = refEntry > 0 ? (Math.abs(nextTp3 - refEntry) / refEntry) * 100 : 0;
+  const splits = trade.tpSplits ?? [40, 35, 25];
+  const weightedReward =
+    (splits[0] / 100) * tp1Pct + (splits[1] / 100) * tp2Pct + (splits[2] / 100) * tp3Pct;
+  const riskRewardRatio = riskPct > 0 ? weightedReward / riskPct : trade.riskRewardRatio;
+
+  const updated: PaperTrade = {
+    ...trade,
+    entryPrice: nextEntry,
+    avgEntryPrice: nextAvgEntry,
+    initialQty: nextInitialQty,
+    remainingQty: nextRemainingQty,
+    initialStopLoss: isWaiting ? nextSl : trade.initialStopLoss,
+    currentStopLoss: nextSl,
+    tp1: nextTp1,
+    tp2: nextTp2,
+    tp3: nextTp3,
+    tpTargets: nextTpTargets,
+    riskPct,
+    riskRewardRatio,
+    initialRiskUsd: isWaiting
+      ? Math.max(1, nextInitialQty * Math.abs(nextEntry - nextSl))
+      : trade.initialRiskUsd,
+    lastCheckedAt: now,
+  };
+
+  return { ok: true, trade: updated };
+}
+
+/**
+ * Strictly Futures-only: closes an active position at live price and immediately opens an
+ * equal-margin opposite-direction MARKET position with mirrored SL/TP distances.
+ */
+export function reversePaperPosition(params: {
+  tradeId: string;
+  existingTrades: PaperTrade[];
+  livePrice: number;
+  bestBid?: number;
+  bestAsk?: number;
+  settings: PaperPortfolioSettings;
+  availableBalanceUsd: number;
+  now?: number;
+}): {
+  feedback: OrderExecutionFeedback;
+  updatedTrades: PaperTrade[];
+} {
+  const {
+    tradeId,
+    existingTrades,
+    livePrice,
+    bestBid,
+    bestAsk,
+    settings,
+    availableBalanceUsd,
+    now = Date.now(),
+  } = params;
+
+  const targetIdx = existingTrades.findIndex((t) => t.id === tradeId);
+  if (targetIdx === -1) {
+    return {
+      feedback: {
+        id: `fb-rev-${now}`,
+        ok: false,
+        kind: 'rejected',
+        title: 'Position Not Found',
+        message: 'Active position could not be found to reverse.',
+        timestamp: now,
+      },
+      updatedTrades: existingTrades,
+    };
+  }
+
+  const target = existingTrades[targetIdx];
+  if (target.marketMode !== 'futures') {
+    return {
+      feedback: {
+        id: `fb-rev-${now}`,
+        ok: false,
+        kind: 'rejected',
+        title: 'Spot Reverse Unsupported',
+        message: 'Position reversal is only available in USD-M Futures mode (Spot shorting is disabled).',
+        timestamp: now,
+      },
+      updatedTrades: existingTrades,
+    };
+  }
+
+  if (!isActiveTradeStatus(target.status)) {
+    return {
+      feedback: {
+        id: `fb-rev-${now}`,
+        ok: false,
+        kind: 'rejected',
+        title: 'Position Not Active',
+        message: 'Only filled active Futures positions can be reversed.',
+        timestamp: now,
+      },
+      updatedTrades: existingTrades,
+    };
+  }
+
+  const px = livePrice > 0 ? livePrice : target.currentPrice;
+  const closed = manualClosePaperTrade(target, px, now, settings, 'REVERSED POSITION');
+  const tradesAfterClose = existingTrades.map((t, i) => (i === targetIdx ? closed : t));
+
+  const nextDir: TradeDirection = target.direction === 'LONG' ? 'SHORT' : 'LONG';
+  const dirSign = nextDir === 'LONG' ? 1 : -1;
+  const basis = target.avgEntryPrice > 0 ? target.avgEntryPrice : target.entryPrice;
+  const slDistPct = Math.max(0.005, Math.min(0.08, Math.abs(basis - target.initialStopLoss) / Math.max(1e-9, basis)));
+  const tp1DistPct = Math.max(slDistPct * 1.4, Math.abs(target.tp1 - basis) / Math.max(1e-9, basis));
+  const tp2DistPct = Math.max(tp1DistPct * 1.5, Math.abs(target.tp2 - basis) / Math.max(1e-9, basis));
+  const tp3DistPct = Math.max(tp2DistPct * 1.4, Math.abs(target.tp3 - basis) / Math.max(1e-9, basis));
+
+  const releasedMargin = target.marginUsd * (target.remainingPct / 100);
+  const effectiveAvailable = Math.max(0, availableBalanceUsd + releasedMargin + (closed.realizedPnlUsd - target.realizedPnlUsd));
+  const nextMargin = Math.min(effectiveAvailable * 0.98, Math.max(10, target.marginUsd));
+
+  const submitRes = submitManualPaperOrder({
+    request: {
+      symbol: target.symbol,
+      marketMode: 'futures',
+      direction: nextDir,
+      style: target.style,
+      orderType: 'MARKET',
+      marginMode: target.marginMode,
+      leverage: target.leverage,
+      marginUsd: nextMargin,
+      reduceOnly: false,
+      timeInForce: 'GTC',
+      stopLoss: px * (1 - dirSign * slDistPct),
+      tp1: px * (1 + dirSign * tp1DistPct),
+      tp2: px * (1 + dirSign * tp2DistPct),
+      tp3: px * (1 + dirSign * tp3DistPct),
+    },
+    existingTrades: tradesAfterClose,
+    livePrice: px,
+    bestBid,
+    bestAsk,
+    settings,
+    availableBalanceUsd: effectiveAvailable,
+    now: now + 1,
+  });
+
+  if (!submitRes.feedback.ok) {
+    return {
+      feedback: {
+        id: `fb-rev-${now}`,
+        ok: true,
+        kind: 'warning',
+        title: 'Closed (Reverse Margin Low)',
+        message: `Closed ${target.direction} ${target.baseAsset}, but opposite entry was skipped: ${submitRes.feedback.message}`,
+        timestamp: now,
+        trade: closed,
+      },
+      updatedTrades: tradesAfterClose,
+    };
+  }
+
+  return {
+    feedback: {
+      id: `fb-rev-${now}`,
+      ok: true,
+      kind: 'success',
+      title: `Reversed to ${nextDir}`,
+      message: `Closed ${target.direction} and opened ${nextDir} ${target.baseAsset}/USDT (${target.leverage}x ${target.marginMode}) @ $${px.toPrecision(6)}.`,
+      timestamp: now,
+      trade: submitRes.feedback.trade,
+    },
+    updatedTrades: submitRes.updatedTrades,
   };
 }
 

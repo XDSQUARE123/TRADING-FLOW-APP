@@ -23,33 +23,98 @@ export const DEFAULT_FILTERS: ScannerFilters = {
 };
 
 const ROLLING_WINDOW_MS = 60_000;
+export const ROLLING_BUFFER_RETENTION_MS = 75_000;
+export const ROLLING_1M_TARGET_MS = 60_000;
+export const ROLLING_MIN_ANCHOR_AGE_MS = 5_000;
 
 /**
- * Maintains a rolling 60-second window of price & volume observations
- * and returns the 1-minute % price change and volume surge multiple.
+ * Computes 24h percentage change directly from live close and 24h open price whenever open24h > 0,
+ * falling back to exchange-provided percent string (`P` / `priceChangePercent`) or previous value.
+ */
+export function compute24hChangePct(
+  closePrice: number,
+  open24hPrice?: number | string | null,
+  rawPercentField?: number | string | null,
+  fallbackPct = 0
+): number {
+  const openNum = Number(open24hPrice);
+  if (Number.isFinite(closePrice) && closePrice > 0 && Number.isFinite(openNum) && openNum > 0) {
+    return ((closePrice - openNum) / openNum) * 100;
+  }
+  if (rawPercentField !== undefined && rawPercentField !== null && String(rawPercentField).trim() !== '') {
+    const parsed = Number(rawPercentField);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Number.isFinite(fallbackPct) ? fallbackPct : 0;
+}
+
+export interface RollingHistoryOptions {
+  retentionMs?: number;
+  targetWindowMs?: number;
+  minAnchorAgeMs?: number;
+}
+
+/**
+ * Maintains a lightweight per-symbol rolling price & volume buffer and computes
+ * the 1-minute % change against the ~60s-ago tick (or earliest buffered tick once
+ * minAnchorAgeMs has elapsed so values update immediately instead of sticking at 0.00%).
  */
 export function updateRollingHistory(
   history: PricePoint[],
   now: number,
   price: number,
-  quoteVolume: number
+  quoteVolume: number,
+  options?: RollingHistoryOptions
 ): { history: PricePoint[]; change1mPct: number; volumeSurgeRatio: number } {
-  const cutoff = now - ROLLING_WINDOW_MS;
+  const retentionMs = options?.retentionMs ?? ROLLING_WINDOW_MS;
+  const targetWindowMs = options?.targetWindowMs ?? ROLLING_1M_TARGET_MS;
+  const minAnchorAgeMs = options?.minAnchorAgeMs ?? 0;
+
+  const cutoff = now - retentionMs;
   const pruned = history.filter((pt) => pt.ts >= cutoff);
   pruned.push({ ts: now, price, quoteVolume });
 
   const oldest = pruned[0];
+  let anchor: PricePoint | undefined = oldest;
+
+  if (pruned.length >= 2 && oldest) {
+    const oldestAgeMs = now - oldest.ts;
+    if (oldestAgeMs >= targetWindowMs) {
+      // Pick the buffered point closest to (now - 60s)
+      const targetTs = now - targetWindowMs;
+      let best = oldest;
+      let bestDist = Math.abs(oldest.ts - targetTs);
+      for (let i = 1; i < pruned.length - 1; i++) {
+        const pt = pruned[i];
+        const dist = Math.abs(pt.ts - targetTs);
+        if (dist <= bestDist) {
+          best = pt;
+          bestDist = dist;
+        }
+      }
+      anchor = best;
+    } else if (oldestAgeMs >= minAnchorAgeMs) {
+      // At least 5s of ticks exist -> use earliest buffered tick for immediate live 1m %
+      anchor = oldest;
+    } else {
+      anchor = undefined;
+    }
+  } else {
+    anchor = undefined;
+  }
+
   let change1mPct = 0;
-  if (oldest && oldest.price > 0) {
-    change1mPct = ((price - oldest.price) / oldest.price) * 100;
+  if (anchor && anchor.price > 0) {
+    change1mPct = ((price - anchor.price) / anchor.price) * 100;
   }
 
   // Estimate short-term volume burst vs average 1-minute baseline of 24h volume
   // Wait until at least 10 seconds of rolling ticks exist so first-second frames do not spike falsely
   let volumeSurgeRatio = 1;
-  if (pruned.length >= 2 && quoteVolume > 0) {
-    const elapsedSec = (now - oldest.ts) / 1000;
-    const deltaVol = Math.max(0, quoteVolume - oldest.quoteVolume);
+  const volAnchor = anchor ?? oldest;
+  if (pruned.length >= 2 && quoteVolume > 0 && volAnchor) {
+    const elapsedSec = (now - volAnchor.ts) / 1000;
+    const deltaVol = Math.max(0, quoteVolume - volAnchor.quoteVolume);
     const expectedVolPerSec = quoteVolume / 86_400;
     if (elapsedSec >= 10 && expectedVolPerSec > 0 && deltaVol > 0) {
       volumeSurgeRatio = deltaVol / (expectedVolPerSec * elapsedSec);
@@ -58,7 +123,7 @@ export function updateRollingHistory(
 
   return {
     history: pruned,
-    change1mPct,
+    change1mPct: Number.isFinite(change1mPct) ? change1mPct : 0,
     volumeSurgeRatio: Number.isFinite(volumeSurgeRatio) ? volumeSurgeRatio : 1,
   };
 }
@@ -281,7 +346,7 @@ export function appendAggTrades(
   }
   cvdSeries.push(cvdUsd);
 
-  const mergedTrades = [...incoming.reverse(), ...prev.trades].slice(0, maxTrades);
+  const mergedTrades = [...[...incoming].reverse(), ...prev.trades].slice(0, maxTrades);
   const totalVol = buyVolumeUsd + sellVolumeUsd;
   const buyRatioPct = totalVol > 0 ? (buyVolumeUsd / totalVol) * 100 : 50;
 
@@ -494,22 +559,22 @@ export function computeOverviewStats(
 ): MarketOverviewStats {
   let bullishSignalsCount = 0;
   let bearishSignalsCount = 0;
-  let whaleAndImbalanceCount = activeWhaleCount;
+  let imbalanceSignalsCount = 0;
+  let whaleSignalsCount = 0;
   let totalVolume24hUsd = 0;
   let topGainer: MarketPair | null = null;
 
   for (const s of signals) {
     if (s.direction === 'bullish') bullishSignalsCount++;
     else if (s.direction === 'bearish') bearishSignalsCount++;
-    if (
-      s.type === 'BULLISH_IMBALANCE' ||
-      s.type === 'BEARISH_IMBALANCE' ||
-      s.type === 'WHALE_BID_WALL' ||
-      s.type === 'WHALE_ASK_WALL'
-    ) {
-      whaleAndImbalanceCount++;
+    if (s.type === 'BULLISH_IMBALANCE' || s.type === 'BEARISH_IMBALANCE') {
+      imbalanceSignalsCount++;
+    } else if (s.type === 'WHALE_BID_WALL' || s.type === 'WHALE_ASK_WALL') {
+      whaleSignalsCount++;
     }
   }
+
+  const whaleAndImbalanceCount = imbalanceSignalsCount + Math.max(activeWhaleCount, whaleSignalsCount);
 
   for (const p of pairs) {
     totalVolume24hUsd += p.quoteVolume24h;

@@ -16,6 +16,7 @@ import type {
   SpotHolding,
 } from '../types/market';
 import { fetchBinanceKlines } from '../services/binanceKlines';
+import { evaluatePreTradeVeto } from '../services/aiQuantAgent';
 import {
   FUTURES_TICKER_REST_URLS,
   FUTURES_TICKER_WS_URLS,
@@ -36,9 +37,12 @@ import {
   isTerminalTradeStatus,
   isWaitingOrderStatus,
   manualClosePaperTrade,
+  modifyPaperTradeLevels,
   normalizePaperTrade,
   reconcileTradeWithCandles,
+  reversePaperPosition,
   submitManualPaperOrder,
+  type PaperTradeLevelPatch,
 } from '../utils/paperTradingEngine';
 import {
   applyMoneyPlanToSettings,
@@ -295,8 +299,19 @@ export interface UsePaperTradingEngineResult {
   dismissFeedbackToast: (id: string) => void;
   manualCloseTrade: (tradeId: string) => void;
   cancelPendingOrder: (tradeId: string) => void;
+  modifyTradeLevels: (
+    tradeId: string,
+    patch: PaperTradeLevelPatch
+  ) => { ok: boolean; error?: string };
+  reversePosition: (tradeId: string) => OrderExecutionFeedback;
+  notifyChartAlert: (
+    title: string,
+    message: string,
+    kind?: 'success' | 'warning' | 'rejected'
+  ) => void;
   resetPortfolio: (targetMode?: MarketMode) => void;
   exportCsv: (targetMode?: MarketMode | 'combined') => void;
+  attachTradeAutopsy: (tradeId: string, aiAutopsy: NonNullable<PaperTrade['aiAutopsy']>) => void;
 }
 
 export function usePaperTradingEngine(params: {
@@ -307,6 +322,9 @@ export function usePaperTradingEngine(params: {
   orderBook: OrderBookSnapshot | null;
   cloudMoneyPlanJson?: string | null;
   onSyncMoneyPlanJson?: (json: string) => void;
+  aiAgentConfig?: { enabled: boolean; preTradeVeto: boolean } | null;
+  newsHeadlines?: string[];
+  onTradeClosed?: (trade: PaperTrade) => void;
 }): UsePaperTradingEngineResult {
   const {
     marketMode,
@@ -316,6 +334,9 @@ export function usePaperTradingEngine(params: {
     orderBook,
     cloudMoneyPlanJson,
     onSyncMoneyPlanJson,
+    aiAgentConfig = null,
+    newsHeadlines = [],
+    onTradeClosed,
   } = params;
 
   const initialPaper = useMemo(() => loadDualPaperState(), []);
@@ -329,6 +350,32 @@ export function usePaperTradingEngine(params: {
   );
   const [spotTrades, setSpotTrades] = useState<PaperTrade[]>(initialPaper.spotTrades);
   const [futuresTrades, setFuturesTrades] = useState<PaperTrade[]>(initialPaper.futuresTrades);
+
+  const onTradeClosedRef = useRef(onTradeClosed);
+  onTradeClosedRef.current = onTradeClosed;
+  const seenClosedTradeIdsRef = useRef<Set<string>>(
+    new Set(
+      [...initialPaper.spotTrades, ...initialPaper.futuresTrades]
+        .filter((t) => t.closedAt !== null && t.status !== 'EXPIRED' && t.status !== 'CANCELED')
+        .map((t) => t.id)
+    )
+  );
+
+  useEffect(() => {
+    const cb = onTradeClosedRef.current;
+    if (!cb) return;
+    for (const t of [...spotTrades, ...futuresTrades]) {
+      if (
+        t.closedAt !== null &&
+        t.status !== 'EXPIRED' &&
+        t.status !== 'CANCELED' &&
+        !seenClosedTradeIdsRef.current.has(t.id)
+      ) {
+        seenClosedTradeIdsRef.current.add(t.id);
+        cb(t);
+      }
+    }
+  }, [spotTrades, futuresTrades]);
 
   const [activePlanId, setActivePlanId] = useState<MoneyPlanId>(initialPlan.activePlanId);
   const [customPlan, setCustomPlan] = useState<MoneyManagementPlan>(initialPlan.customPlan);
@@ -731,67 +778,107 @@ export function usePaperTradingEngine(params: {
     if (signals.length === 0) return;
 
     const spotSigs = signals.filter(
-      (s) => s.marketMode === 'spot' && !s.isBearishWarning && s.direction === 'LONG'
+      (s) =>
+        s.marketMode === 'spot' &&
+        !s.isBearishWarning &&
+        !s.isWaitCard &&
+        s.aPlusStatus !== 'BLOCKED' &&
+        s.direction === 'LONG'
     );
-    const futSigs = signals.filter((s) => s.marketMode === 'futures' && !s.isBearishWarning);
+    const futSigs = signals.filter(
+      (s) =>
+        s.marketMode === 'futures' &&
+        !s.isBearishWarning &&
+        !s.isWaitCard &&
+        s.aPlusStatus !== 'BLOCKED'
+    );
 
-    if (
-      spotSigs.length > 0 &&
-      spotSettingsRef.current.autoTradeEnabled &&
-      !spotSettingsRef.current.circuitBreakerTripped
-    ) {
-      setSpotTrades((prev) => {
-        const curStats = computePortfolioStats(prev, spotSettingsRef.current, spotPricesRef.current);
-        const additions: PaperTrade[] = [];
-        let working = prev;
-        for (const sig of spotSigs) {
-          if (!canEnrollSignal(working, sig, spotSettingsRef.current)) continue;
-          const created = createPaperTradeFromSignal(sig, spotSettingsRef.current, curStats.equityUsd);
-          additions.push(created);
-          working = [created, ...working];
-        }
-        if (additions.length === 0) return prev;
-        const next = [...additions, ...prev].slice(0, MAX_STORED_TRADES_PER_WALLET);
-        persistNow({ spotTrades: next });
-        return next;
-      });
-    }
+    const runAutoEnroll = async (
+      sigs: FullTradeSignal[],
+      settingsRef: React.MutableRefObject<PaperPortfolioSettings>,
+      pricesRef: React.MutableRefObject<Record<string, number>>,
+      setTradesFn: React.Dispatch<React.SetStateAction<PaperTrade[]>>,
+      persistKey: 'spotTrades' | 'futuresTrades'
+    ) => {
+      if (
+        sigs.length === 0 ||
+        !settingsRef.current.autoTradeEnabled ||
+        settingsRef.current.circuitBreakerTripped
+      ) {
+        return;
+      }
 
-    if (
-      futSigs.length > 0 &&
-      futuresSettingsRef.current.autoTradeEnabled &&
-      !futuresSettingsRef.current.circuitBreakerTripped
-    ) {
-      setFuturesTrades((prev) => {
-        const curStats = computePortfolioStats(
-          prev,
-          futuresSettingsRef.current,
-          futuresPricesRef.current
+      const useVeto = Boolean(aiAgentConfig?.enabled && aiAgentConfig?.preTradeVeto);
+      const vetoMap = new Map<string, { decision: string; sizeMultiplier: 1 | 0.5 }>();
+      if (useVeto) {
+        await Promise.all(
+          sigs.map(async (sig) => {
+            const res = await evaluatePreTradeVeto({
+              symbol: sig.symbol,
+              marketMode: sig.marketMode,
+              side: sig.direction,
+              strategyName: sig.style,
+              entry: sig.entryPrice,
+              sl: sig.stopLoss,
+              tp1: sig.tp1,
+              rrRatio: sig.riskRewardRatio,
+              adx14: sig.regime?.adx14,
+              regime: sig.regime?.regime,
+              btcBias: sig.btcAlignment?.btcBias,
+              orderBookImbalance: sig.triggerSnapshot?.indicators.bidPressurePct,
+              headlines: newsHeadlines,
+              candleCloseTime: sig.triggerSnapshot?.candleCloseTime ?? Date.now(),
+            });
+            vetoMap.set(sig.id, { decision: res.decision, sizeMultiplier: res.sizeMultiplier });
+          })
         );
+      }
+
+      setTradesFn((prev) => {
+        const curStats = computePortfolioStats(prev, settingsRef.current, pricesRef.current);
         const additions: PaperTrade[] = [];
         let working = prev;
-        for (const sig of futSigs) {
-          if (!canEnrollSignal(working, sig, futuresSettingsRef.current)) continue;
-          const created = createPaperTradeFromSignal(
-            sig,
-            futuresSettingsRef.current,
-            curStats.equityUsd
-          );
+        for (const sig of sigs) {
+          if (!canEnrollSignal(working, sig, settingsRef.current)) continue;
+          const veto = vetoMap.get(sig.id);
+          if (veto?.decision === 'VETO') continue;
+          const effectiveSettings =
+            veto?.sizeMultiplier === 0.5
+              ? {
+                  ...settingsRef.current,
+                  riskPerTradePct: settingsRef.current.riskPerTradePct * 0.5,
+                  fixedMarginUsd: settingsRef.current.fixedMarginUsd * 0.5,
+                  fixedRiskUsd: (settingsRef.current.fixedRiskUsd ?? 25) * 0.5,
+                }
+              : settingsRef.current;
+          const created = createPaperTradeFromSignal(sig, effectiveSettings, curStats.equityUsd);
           additions.push(created);
           working = [created, ...working];
         }
         if (additions.length === 0) return prev;
         const next = [...additions, ...prev].slice(0, MAX_STORED_TRADES_PER_WALLET);
-        persistNow({ futuresTrades: next });
+        persistNow({ [persistKey]: next });
         return next;
       });
-    }
+    };
+
+    void runAutoEnroll(spotSigs, spotSettingsRef, spotPricesRef, setSpotTrades, 'spotTrades');
+    void runAutoEnroll(
+      futSigs,
+      futuresSettingsRef,
+      futuresPricesRef,
+      setFuturesTrades,
+      'futuresTrades'
+    );
   }, [
     signals,
     spotSettings.autoTradeEnabled,
     spotSettings.circuitBreakerTripped,
     futuresSettings.autoTradeEnabled,
     futuresSettings.circuitBreakerTripped,
+    aiAgentConfig?.enabled,
+    aiAgentConfig?.preTradeVeto,
+    newsHeadlines,
     persistNow,
   ]);
 
@@ -1223,6 +1310,131 @@ export function usePaperTradingEngine(params: {
     [persistNow]
   );
 
+  const modifyTradeLevels = useCallback(
+    (
+      tradeId: string,
+      patch: PaperTradeLevelPatch
+    ): { ok: boolean; error?: string } => {
+      const now = Date.now();
+      const inSpot = spotTradesRef.current.some((t) => t.id === tradeId);
+      const sourceList = inSpot ? spotTradesRef.current : futuresTradesRef.current;
+      const target = sourceList.find((t) => t.id === tradeId);
+      if (!target) {
+        return { ok: false, error: 'Order not found.' };
+      }
+
+      const res = modifyPaperTradeLevels(target, patch, now);
+      if (!res.ok) {
+        pushToast({
+          id: `fb-mod-err-${now}`,
+          ok: false,
+          kind: 'rejected',
+          title: 'Order Modify Rejected',
+          message: res.error || 'Invalid price level.',
+          timestamp: now,
+        });
+        return { ok: false, error: res.error };
+      }
+
+      if (inSpot) {
+        setSpotTrades((prev) => {
+          const next = prev.map((t) => (t.id === tradeId ? res.trade : t));
+          persistNow({ spotTrades: next });
+          return next;
+        });
+      } else {
+        setFuturesTrades((prev) => {
+          const next = prev.map((t) => (t.id === tradeId ? res.trade : t));
+          persistNow({ futuresTrades: next });
+          return next;
+        });
+      }
+
+      const changedParts: string[] = [];
+      if (patch.entryPrice !== undefined) changedParts.push(`Entry $${patch.entryPrice.toPrecision(6)}`);
+      if (patch.stopLoss !== undefined) changedParts.push(`SL $${patch.stopLoss.toPrecision(6)}`);
+      if (patch.tp1 !== undefined) changedParts.push(`TP1 $${patch.tp1.toPrecision(6)}`);
+      if (patch.tp2 !== undefined) changedParts.push(`TP2 $${patch.tp2.toPrecision(6)}`);
+      if (patch.tp3 !== undefined) changedParts.push(`TP3 $${patch.tp3.toPrecision(6)}`);
+
+      pushToast({
+        id: `fb-mod-ok-${now}`,
+        ok: true,
+        kind: 'success',
+        title: `${target.baseAsset}/USDT Updated`,
+        message: changedParts.join(' · ') || 'Order levels updated on chart.',
+        timestamp: now,
+        trade: res.trade,
+      });
+
+      return { ok: true };
+    },
+    [persistNow, pushToast]
+  );
+
+  const reversePosition = useCallback(
+    (tradeId: string): OrderExecutionFeedback => {
+      const now = Date.now();
+      const target = futuresTradesRef.current.find((t) => t.id === tradeId);
+      if (!target) {
+        const fb: OrderExecutionFeedback = {
+          id: `fb-rev-err-${now}`,
+          ok: false,
+          kind: 'rejected',
+          title: 'Reverse Unavailable',
+          message: 'Only active USD-M Futures positions can be reversed.',
+          timestamp: now,
+        };
+        pushToast(fb);
+        return fb;
+      }
+
+      const pMap = futuresPricesRef.current;
+      const qMap = futuresQuotesRef.current;
+      const curStats = computePortfolioStats(
+        futuresTradesRef.current,
+        futuresSettingsRef.current,
+        pMap
+      );
+      const livePx = pMap[target.symbol] ?? target.currentPrice;
+      const quote = qMap[target.symbol];
+
+      const { feedback, updatedTrades } = reversePaperPosition({
+        tradeId,
+        existingTrades: futuresTradesRef.current,
+        livePrice: livePx,
+        bestBid: quote?.bid,
+        bestAsk: quote?.ask,
+        settings: futuresSettingsRef.current,
+        availableBalanceUsd: curStats.availableBalanceUsd,
+        now,
+      });
+
+      if (feedback.ok) {
+        const sliced = updatedTrades.slice(0, MAX_STORED_TRADES_PER_WALLET);
+        setFuturesTrades(sliced);
+        persistNow({ futuresTrades: sliced });
+      }
+      pushToast(feedback);
+      return feedback;
+    },
+    [persistNow, pushToast]
+  );
+
+  const notifyChartAlert = useCallback(
+    (title: string, message: string, kind: 'success' | 'warning' | 'rejected' = 'warning') => {
+      pushToast({
+        id: `fb-alert-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ok: kind !== 'rejected',
+        kind,
+        title,
+        message,
+        timestamp: Date.now(),
+      });
+    },
+    [pushToast]
+  );
+
   const resetPortfolio = useCallback(
     (targetMode?: MarketMode) => {
       const mode = targetMode ?? marketModeRef.current;
@@ -1303,6 +1515,24 @@ export function usePaperTradingEngine(params: {
     return map;
   }, [allTradesCombined]);
 
+  const attachTradeAutopsy = useCallback(
+    (tradeId: string, aiAutopsy: NonNullable<PaperTrade['aiAutopsy']>) => {
+      setSpotTrades((prev) => {
+        if (!prev.some((t) => t.id === tradeId)) return prev;
+        const next = prev.map((t) => (t.id === tradeId ? { ...t, aiAutopsy } : t));
+        persistNow({ spotTrades: next });
+        return next;
+      });
+      setFuturesTrades((prev) => {
+        if (!prev.some((t) => t.id === tradeId)) return prev;
+        const next = prev.map((t) => (t.id === tradeId ? { ...t, aiAutopsy } : t));
+        persistNow({ futuresTrades: next });
+        return next;
+      });
+    },
+    [persistNow]
+  );
+
   return {
     spotTrades,
     futuresTrades,
@@ -1339,7 +1569,11 @@ export function usePaperTradingEngine(params: {
     dismissFeedbackToast,
     manualCloseTrade,
     cancelPendingOrder,
+    modifyTradeLevels,
+    reversePosition,
+    notifyChartAlert,
     resetPortfolio,
     exportCsv,
+    attachTradeAutopsy,
   };
 }

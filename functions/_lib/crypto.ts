@@ -250,6 +250,40 @@ export async function decryptBinanceCredentials(
   };
 }
 
+export async function encryptSecretValue(
+  plaintext: string,
+  masterKey: string
+): Promise<{ cipherText: string; iv: string }> {
+  const aesKey = await deriveVaultAesKey(masterKey);
+  const ivBytes = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: ivBytes },
+    aesKey,
+    encoder.encode(plaintext.trim())
+  );
+  return {
+    cipherText: bytesToBase64Url(new Uint8Array(ct)),
+    iv: bytesToBase64Url(ivBytes),
+  };
+}
+
+export async function decryptSecretValue(
+  cipherText: string,
+  ivB64: string,
+  masterKey: string
+): Promise<string> {
+  if (!ivB64) {
+    throw new Error('Malformed encryption IV record');
+  }
+  const aesKey = await deriveVaultAesKey(masterKey);
+  const pt = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: base64UrlToBytes(ivB64) as BufferSource },
+    aesKey,
+    base64UrlToBytes(cipherText) as BufferSource
+  );
+  return decoder.decode(pt);
+}
+
 export function maskApiKey(apiKey: string): string {
   const clean = apiKey.trim();
   if (clean.length <= 8) return '****';

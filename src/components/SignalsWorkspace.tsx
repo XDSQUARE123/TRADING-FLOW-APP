@@ -1,13 +1,17 @@
 import { useState } from 'react';
 import { Gauge, Layers } from 'lucide-react';
 import type {
+  BtcMacroBias,
   FullTradeSignal,
+  FuturesDerivativesSnapshot,
   MarketMode,
   MarketPair,
+  MarketRegimeInfo,
   MoneyManagementPlan,
   PaperTrade,
   TechnicalAnalysisReport,
 } from '../types/market';
+import type { OnlineBrainState } from '../services/onlineQuantAlgo';
 import { FullTradeSignalsView } from './FullTradeSignalsView';
 import { TechnicalAnalysisPanel } from './TechnicalAnalysisPanel';
 import { stripUsdt } from '../utils/format';
@@ -25,6 +29,11 @@ interface SignalsWorkspaceProps {
   onOpenChart: () => void;
   coinSignals: FullTradeSignal[];
   allSignals: FullTradeSignal[];
+  regime: MarketRegimeInfo | null;
+  btcBias: BtcMacroBias | null;
+  derivatives: FuturesDerivativesSnapshot | null;
+  strictAPlusOnly: boolean;
+  onToggleStrictAPlus: (val: boolean) => void;
   pairs: MarketPair[];
   liveSelectedPrice: number;
   signalsLoading: boolean;
@@ -38,6 +47,7 @@ interface SignalsWorkspaceProps {
   onLoadSignalIntoTicket: (signal: FullTradeSignal) => void;
   onOpenPaperLab: () => void;
   onExecuteOnBinance?: (signal: FullTradeSignal) => void;
+  brainState?: OnlineBrainState;
 }
 
 export function SignalsWorkspace({
@@ -50,6 +60,11 @@ export function SignalsWorkspace({
   onOpenChart,
   coinSignals,
   allSignals,
+  regime,
+  btcBias,
+  derivatives,
+  strictAPlusOnly,
+  onToggleStrictAPlus,
   pairs,
   liveSelectedPrice,
   signalsLoading,
@@ -63,6 +78,7 @@ export function SignalsWorkspace({
   onLoadSignalIntoTicket,
   onOpenPaperLab,
   onExecuteOnBinance,
+  brainState,
 }: SignalsWorkspaceProps) {
   const [mode, setMode] = useState<SignalsMode>('full_signals');
   const baseAsset = stripUsdt(symbol);
@@ -84,7 +100,7 @@ export function SignalsWorkspace({
             </h2>
             <p className="mt-0.5 text-xs text-slate-600 dark:text-[#7D8294]">
               {mode === 'full_signals'
-                ? 'Multi-style limit order setups (Scalp, Intraday, Breakout, Swing) synced with Paper Lab'
+                ? 'Institutional A+ setups (ADX Regime · BTC Correlation · OI/Funding) synced with Paper Lab'
                 : 'Live 15m · 1h · 4h indicator breakdown, pivot zones, and confluence gauge'}
             </p>
           </div>
@@ -135,8 +151,14 @@ export function SignalsWorkspace({
       {mode === 'full_signals' ? (
         <FullTradeSignalsView
           selectedSymbol={symbol}
+          marketMode={marketMode}
           coinSignals={coinSignals}
           allSignals={allSignals}
+          regime={regime}
+          btcBias={btcBias}
+          derivatives={derivatives}
+          strictAPlusOnly={strictAPlusOnly}
+          onToggleStrictAPlus={onToggleStrictAPlus}
           pairs={pairs}
           liveSelectedPrice={liveSelectedPrice}
           loading={signalsLoading}
@@ -150,6 +172,7 @@ export function SignalsWorkspace({
           onLoadInTicket={onLoadSignalIntoTicket}
           onOpenPaperLab={onOpenPaperLab}
           onExecuteOnBinance={onExecuteOnBinance}
+          brainState={brainState}
         />
       ) : (
         <TechnicalAnalysisPanel

@@ -8,11 +8,13 @@ import type {
 } from './types/market';
 import type { StrategyConfig } from './types/strategy';
 import {
+  apiGetAiConfig,
   apiFetchCloudStrategies,
   apiGetSession,
   apiLogout,
   apiSyncCloudStrategies,
   apiUpdateSettings,
+  type AiAgentConfigStatus,
   type SessionSnapshot,
   type UserPreferences,
 } from './services/apiClient';
@@ -64,8 +66,24 @@ export default function App() {
 
   const [settingsModalOpen, setSettingsModalOpen] = useState<boolean>(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<
-    'profile' | 'binance' | 'preferences' | 'install'
+    'profile' | 'binance' | 'ai' | 'preferences' | 'install'
   >('profile');
+  const [aiConfig, setAiConfig] = useState<AiAgentConfigStatus>({
+    hasKey: false,
+    maskedKey: null,
+    model: 'gemini-3.8-flash',
+    enabled: false,
+    preTradeVeto: false,
+    autoOptimizeInterval: 10,
+    hourlyCallLimit: 0,
+    autoDiagnoseLosses: true,
+    callsUsedLastHour: 0,
+  });
+
+  const refreshAiConfig = useCallback(async () => {
+    const res = await apiGetAiConfig();
+    setAiConfig(res.config);
+  }, []);
 
   const [execModalOpen, setExecModalOpen] = useState<boolean>(false);
   const [execSeed, setExecSeed] = useState<PreTradeSeed | null>(null);
@@ -98,8 +116,9 @@ export default function App() {
       if (strats.length > 0) {
         setCloudStrategies(strats);
       }
+      void refreshAiConfig();
     }
-  }, []);
+  }, [refreshAiConfig]);
 
   useEffect(() => {
     let active = true;
@@ -262,6 +281,12 @@ export default function App() {
             setSettingsInitialTab('profile');
             setSettingsModalOpen(true);
           }}
+          aiConfig={aiConfig}
+          onRefreshAiConfig={refreshAiConfig}
+          onOpenAiSettings={() => {
+            setSettingsInitialTab('ai');
+            setSettingsModalOpen(true);
+          }}
           onOpenAuth={() => navigate('/login')}
           onNavigateLanding={() => navigate('/')}
           onPersistPreferences={(prefs) => void handleUpdatePreferences(prefs)}
@@ -280,10 +305,12 @@ export default function App() {
           user={session.user}
           preferences={session.settings}
           binanceKey={session.binanceKey}
+          aiConfig={aiConfig}
           usingLocalFallback={session.usingLocalFallback}
           isStandalonePwa={pwa.isStandalone}
           onClose={() => setSettingsModalOpen(false)}
           onRefreshSession={refreshSession}
+          onRefreshAiConfig={refreshAiConfig}
           onUpdatePreferences={handleUpdatePreferences}
           onSyncStrategiesCloud={() => handleSyncStrategiesCloud()}
           onOpenInstallGuide={() => pwa.setGuideModalOpen(true)}

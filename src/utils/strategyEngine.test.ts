@@ -106,6 +106,8 @@ test('validateStrategyConfigJson validates single JSON, batch arrays, and reject
 test('evaluateRuleGroup supports AND, OR, and CROSSES_ABOVE / CROSSES_BELOW comparators', () => {
   const prev = {
     RSI_14: 29,
+    STOCH_RSI_K: 18,
+    STOCH_RSI_D: 22,
     EMA_9_VS_21_PCT: -0.05,
     EMA_21_VS_50_PCT: 0.1,
     EMA_50_VS_200_PCT: 0.5,

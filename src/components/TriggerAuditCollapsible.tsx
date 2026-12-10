@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronUp, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronUp, ShieldCheck, XCircle } from 'lucide-react';
 import type { TradeTriggerSnapshot } from '../types/market';
 import { formatPrice, formatTimeClock } from '../utils/format';
 
@@ -106,13 +106,17 @@ export function TriggerAuditCollapsible({
                 <div
                   key={r.id}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1 ${
-                    darkConsole
-                      ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-200'
-                      : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                    r.passed
+                      ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                      : 'border-rose-500/25 bg-rose-500/10 text-rose-800 dark:text-rose-200'
                   }`}
                 >
                   <span className="inline-flex items-center gap-1.5 min-w-0">
-                    <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
+                    {r.passed ? (
+                      <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
+                    ) : (
+                      <XCircle className="h-3 w-3 shrink-0 text-rose-500" />
+                    )}
                     <span className="truncate">{r.summary}</span>
                   </span>
                 </div>

@@ -22,6 +22,39 @@
     <meta name="apple-mobile-web-app-title" content="DepthFlow" />
     <script>
       (function () {
+        function isBrowserExtensionNoise(msg, src, stack) {
+          var text = String(msg || '') + ' ' + String(src || '') + ' ' + String(stack || '');
+          return (
+            text.indexOf('chrome-extension://') !== -1 ||
+            text.indexOf('moz-extension://') !== -1 ||
+            text.indexOf('safari-extension://') !== -1 ||
+            text.indexOf('Failed to connect to MetaMask') !== -1
+          );
+        }
+        window.addEventListener(
+          'error',
+          function (event) {
+            var stack = event && event.error && event.error.stack ? event.error.stack : '';
+            if (isBrowserExtensionNoise(event && event.message, event && event.filename, stack)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'unhandledrejection',
+          function (event) {
+            var reason = event && event.reason;
+            var msg = typeof reason === 'string' ? reason : (reason && reason.message) || '';
+            var stack = reason && reason.stack ? reason.stack : '';
+            if (isBrowserExtensionNoise(msg, '', stack)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
         try {
           var saved = localStorage.getItem('depthflow-theme');
           var theme = saved === 'light' ? 'light' : 'dark';

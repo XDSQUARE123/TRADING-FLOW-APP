@@ -20,6 +20,7 @@ import type {
   StrategyMetricId,
   StrategyRuleGroup,
   StrategyValidationResult,
+  SymbolRuleEvalMatrix,
 } from '../types/strategy';
 import {
   computeATRNullable,
@@ -27,6 +28,7 @@ import {
   computeEMAValues,
   computeMACDSeries,
   computeRSISeries,
+  computeStochRSISeries,
   computeVWAPSeries,
   computeVolumeSpikeRatioNullable,
 } from './technicalIndicators';
@@ -64,6 +66,22 @@ export const STRATEGY_METRICS: StrategyMetricMeta[] = [
     defaultComparator: '<=',
     defaultValue: 35,
     description: 'Wilder 14-period Relative Strength Index (0–100)',
+  },
+  {
+    id: 'STOCH_RSI_K',
+    label: 'Stoch RSI %K (3,3,14,14)',
+    unit: 'pts',
+    defaultComparator: '<=',
+    defaultValue: 20,
+    description: 'TradingView Stochastic RSI fast %K line (0–100)',
+  },
+  {
+    id: 'STOCH_RSI_D',
+    label: 'Stoch RSI %D (3,3,14,14)',
+    unit: 'pts',
+    defaultComparator: '<=',
+    defaultValue: 20,
+    description: 'TradingView Stochastic RSI signal %D line (0–100)',
   },
   {
     id: 'EMA_9_VS_21_PCT',
@@ -258,6 +276,16 @@ function normalizeSplits(raw?: unknown): [number, number, number] {
   return [40, 35, 25];
 }
 
+const METRIC_ALIASES: Record<string, StrategyMetricId> = {
+  BB_POS_PCT: 'BB_PERCENT_B',
+};
+
+function normalizeMetricId(raw: unknown): StrategyMetricId | null {
+  if (typeof raw !== 'string') return null;
+  const mapped = METRIC_ALIASES[raw] ?? raw;
+  return VALID_METRICS.has(mapped as StrategyMetricId) ? (mapped as StrategyMetricId) : null;
+}
+
 function sanitizeRuleGroup(raw: unknown, fallback: StrategyRuleGroup): StrategyRuleGroup {
   if (!raw || typeof raw !== 'object') return fallback;
   const obj = raw as Partial<StrategyRuleGroup>;
@@ -267,10 +295,14 @@ function sanitizeRuleGroup(raw: unknown, fallback: StrategyRuleGroup): StrategyR
     .filter((c): c is StrategyCondition => Boolean(c && typeof c === 'object'))
     .map((c, idx) => ({
       id: typeof c.id === 'string' && c.id.trim() ? c.id : `cond-${idx + 1}`,
-      metric: VALID_METRICS.has(c.metric) ? c.metric : 'RSI_14',
+      metric: normalizeMetricId(c.metric) ?? 'RSI_14',
       comparator: VALID_COMPARATORS.has(c.comparator) ? c.comparator : '>=',
       value: Number.isFinite(Number(c.value)) ? Number(c.value) : 50,
       enabled: c.enabled !== false,
+      candleOffset:
+        typeof c.candleOffset === 'number' && Number.isFinite(c.candleOffset) && c.candleOffset >= 0
+          ? Math.min(20, Math.floor(c.candleOffset))
+          : undefined,
     }));
   return { logic, conditions };
 }
@@ -338,11 +370,25 @@ export function sanitizeStrategyConfig(raw: Partial<StrategyConfig>): StrategyCo
       raw.timeframe === '1d'
         ? raw.timeframe
         : '15m',
+    htfTimeframe:
+      raw.htfTimeframe === '1m' ||
+      raw.htfTimeframe === '5m' ||
+      raw.htfTimeframe === '15m' ||
+      raw.htfTimeframe === '1h' ||
+      raw.htfTimeframe === '4h' ||
+      raw.htfTimeframe === '1d'
+        ? raw.htfTimeframe
+        : null,
     directionMode,
     longEntry: sanitizeRuleGroup(raw.longEntry, base.longEntry),
     shortEntry: isSpot
       ? { logic: 'AND', conditions: [] }
       : sanitizeRuleGroup(raw.shortEntry, base.shortEntry),
+    exitLong: raw.exitLong ? sanitizeRuleGroup(raw.exitLong, { logic: 'OR', conditions: [] }) : undefined,
+    exitShort:
+      !isSpot && raw.exitShort
+        ? sanitizeRuleGroup(raw.exitShort, { logic: 'OR', conditions: [] })
+        : undefined,
     execution: {
       style:
         rawExec.style === 'SCALP' ||
@@ -451,6 +497,42 @@ export function validateStrategyConfigJson(rawJson: string): StrategyValidationR
       errors.push(`${prefix}Field "marketMode" must be "spot" or "futures".`);
     }
 
+    const validateGroup = (groupName: string, rawGroup: unknown) => {
+      if (rawGroup === undefined || rawGroup === null) return;
+      if (typeof rawGroup !== 'object') {
+        errors.push(`${prefix}Field "${groupName}" must be an object.`);
+        return;
+      }
+      const g = rawGroup as Record<string, unknown>;
+      if (g.logic !== undefined && g.logic !== 'AND' && g.logic !== 'OR') {
+        errors.push(`${prefix}Unsupported logic operator "${String(g.logic)}" in ${groupName}. Expected "AND" or "OR".`);
+      }
+      if (Array.isArray(g.conditions)) {
+        for (let ci = 0; ci < g.conditions.length; ci++) {
+          const cond = g.conditions[ci] as Record<string, unknown> | null;
+          if (!cond || typeof cond !== 'object') {
+            errors.push(`${prefix}Invalid condition #${ci + 1} in ${groupName}.`);
+            continue;
+          }
+          if (!normalizeMetricId(cond.metric)) {
+            errors.push(
+              `${prefix}Unsupported metric "${String(cond.metric)}" in ${groupName} condition #${ci + 1}.`
+            );
+          }
+          if (!VALID_COMPARATORS.has(cond.comparator as StrategyComparator)) {
+            errors.push(
+              `${prefix}Unsupported comparator "${String(cond.comparator)}" in ${groupName} condition #${ci + 1}.`
+            );
+          }
+        }
+      }
+    };
+
+    validateGroup('longEntry', obj.longEntry);
+    validateGroup('shortEntry', obj.shortEntry);
+    validateGroup('exitLong', obj.exitLong);
+    validateGroup('exitShort', obj.exitShort);
+
     if (errors.length > 0) continue;
 
     const normalized = sanitizeStrategyConfig(obj as Partial<StrategyConfig>);
@@ -507,6 +589,10 @@ export function computeMinRequiredCandles(strategy: StrategyConfig): number {
       case 'MACD_HIST':
         minBars = Math.max(minBars, 45);
         break;
+      case 'STOCH_RSI_K':
+      case 'STOCH_RSI_D':
+        minBars = Math.max(minBars, 36);
+        break;
       case 'RSI_14':
       case 'BB_BANDWIDTH_PCT':
       case 'BB_PERCENT_B':
@@ -552,7 +638,8 @@ export function computeStrategyMetricSnapshots(params: {
   const targetSym = symbol || pair?.symbol || orderBook?.symbol || '';
 
   const buildAt = (
-    slice: CandleBar[]
+    slice: CandleBar[],
+    isPrevious = false
   ): {
     metrics: NullableMetricSnapshotMap;
     rawIndicators: TradeTriggerSnapshot['indicators'];
@@ -567,6 +654,7 @@ export function computeStrategyMetricSnapshots(params: {
     const ema200 = computeEMAValues(closes, 200).at(-1) ?? null;
     const vwap = slice.length > 0 ? (computeVWAPSeries(slice).at(-1)?.value ?? null) : null;
     const rsi = computeRSISeries(slice, 14).at(-1)?.value ?? null;
+    const stochRsi = computeStochRSISeries(slice, 14, 14, 3, 3).at(-1) ?? null;
     const atr14 = computeATRNullable(slice, 14);
     const macdHist = computeMACDSeries(slice, 12, 26, 9).at(-1)?.histogram ?? null;
     const bb = computeBollingerSeries(slice, 20, 2).at(-1) ?? null;
@@ -593,6 +681,8 @@ export function computeStrategyMetricSnapshots(params: {
 
     const metrics: NullableMetricSnapshotMap = {
       RSI_14: rsi !== null && Number.isFinite(rsi) ? rsi : null,
+      STOCH_RSI_K: stochRsi && Number.isFinite(stochRsi.k) ? stochRsi.k : null,
+      STOCH_RSI_D: stochRsi && Number.isFinite(stochRsi.d) ? stochRsi.d : null,
       EMA_9_VS_21_PCT:
         ema9 !== null && ema21 !== null && ema21 > 0 ? ((ema9 - ema21) / ema21) * 100 : null,
       EMA_21_VS_50_PCT:
@@ -605,16 +695,18 @@ export function computeStrategyMetricSnapshots(params: {
       BB_BANDWIDTH_PCT: bb && Number.isFinite(bb.bandwidthPct) ? bb.bandwidthPct : null,
       BB_PERCENT_B: percentB !== null && Number.isFinite(percentB) ? percentB : null,
       VOLUME_SPIKE_RATIO: volRatio !== null && Number.isFinite(volRatio) ? volRatio : null,
-      CHANGE_1M_PCT: pair && Number.isFinite(pair.change1mPct) ? pair.change1mPct : null,
-      CHANGE_24H_PCT: pair && Number.isFinite(pair.change24hPct) ? pair.change24hPct : null,
-      BID_PRESSURE_PCT: bidPressure,
-      CVD_BUY_RATIO_PCT: cvdBuyRatio,
+      CHANGE_1M_PCT: !isPrevious && pair && Number.isFinite(pair.change1mPct) ? pair.change1mPct : null,
+      CHANGE_24H_PCT: !isPrevious && pair && Number.isFinite(pair.change24hPct) ? pair.change24hPct : null,
+      BID_PRESSURE_PCT: isPrevious ? null : bidPressure,
+      CVD_BUY_RATIO_PCT: isPrevious ? null : cvdBuyRatio,
     };
 
     return {
       metrics,
       rawIndicators: {
         rsi14: metrics.RSI_14,
+        stochRsiK: metrics.STOCH_RSI_K,
+        stochRsiD: metrics.STOCH_RSI_D,
         atr14,
         ema9,
         ema21,
@@ -630,8 +722,8 @@ export function computeStrategyMetricSnapshots(params: {
     };
   };
 
-  const curSnap = buildAt(candles);
-  const prevSnap = buildAt(candles.slice(0, -1));
+  const curSnap = buildAt(candles, false);
+  const prevSnap = buildAt(candles.slice(0, -1), true);
 
   return {
     current: curSnap.metrics,
@@ -723,8 +815,12 @@ export function evaluateRuleGroup(
     };
   });
 
-  // Strict Warm-Up & NaN Invariant: If any operand is null/undefined/NaN, NEVER match or coerce to 0
-  if (hasMissingOperand) {
+  // Strict Warm-Up & NaN Invariant:
+  // For AND groups, any missing operand blocks matching.
+  // For OR groups, if at least one active condition passed, the OR group matches;
+  // only skip as warm-up if no condition passed and at least one operand was missing.
+  const anyPassed = results.some((r) => r.ok);
+  if (group.logic === 'AND' ? hasMissingOperand : !anyPassed && hasMissingOperand) {
     return {
       matched: false,
       matchedLabels: [],
@@ -734,7 +830,7 @@ export function evaluateRuleGroup(
   }
 
   const matched =
-    group.logic === 'AND' ? results.every((r) => r.ok) : results.some((r) => r.ok);
+    group.logic === 'AND' ? results.every((r) => r.ok) : anyPassed;
 
   return {
     matched,
@@ -770,7 +866,8 @@ export function resolveStrategyUniverse(
 
 function roundPx(price: number): number {
   if (!Number.isFinite(price) || price <= 0) return price;
-  const decimals = price >= 1000 ? 2 : price >= 10 ? 3 : price >= 1 ? 4 : price >= 0.01 ? 5 : 6;
+  const decimals =
+    price >= 1000 ? 2 : price >= 10 ? 3 : price >= 1 ? 4 : price >= 0.01 ? 5 : price >= 0.0001 ? 6 : 8;
   const factor = Math.pow(10, decimals);
   return Math.round(price * factor) / factor;
 }
@@ -788,12 +885,31 @@ export interface StrategySymbolEvalDiagnostic {
   status: StrategySymbolEvalStatus;
   reason?: string;
   latestClosedCandleCloseMs: number | null;
+  ruleMatrix?: SymbolRuleEvalMatrix;
 }
+
+const EMPTY_NULL_SNAPSHOT: NullableMetricSnapshotMap = {
+  RSI_14: null,
+  STOCH_RSI_K: null,
+  STOCH_RSI_D: null,
+  EMA_9_VS_21_PCT: null,
+  EMA_21_VS_50_PCT: null,
+  EMA_50_VS_200_PCT: null,
+  PRICE_VS_VWAP_PCT: null,
+  MACD_HIST: null,
+  BB_BANDWIDTH_PCT: null,
+  BB_PERCENT_B: null,
+  VOLUME_SPIKE_RATIO: null,
+  CHANGE_1M_PCT: null,
+  CHANGE_24H_PCT: null,
+  BID_PRESSURE_PCT: null,
+  CVD_BUY_RATIO_PCT: null,
+};
 
 /**
  * Evaluates a StrategyConfig v1.0 against a symbol's CLOSED klines + live market telemetry
  * with strict New-Candle-Only activation gating, dynamic indicator warm-up / NaN protection,
- * live Bid/Ask limit pricing, and structured Proof-of-Logic Trade Audit Snapshots.
+ * live Bid/Ask limit pricing, per-symbol Live Rule Monitor telemetry, and structured Proof-of-Logic Trade Audit Snapshots.
  */
 export function evaluateStrategyOnSymbolWithDiagnostics(params: {
   strategy: StrategyConfig;
@@ -824,6 +940,7 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
     enforceClosedCandleGate = false,
   } = params;
 
+  const isSpot = strategy.marketMode === 'spot';
   const evaluableCandles = enforceClosedCandleGate
     ? getClosedCandles(candles, strategy.timeframe, now)
     : candles;
@@ -832,12 +949,69 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
   const latestBar = evaluableCandles[evaluableCandles.length - 1];
   const latestCloseMs = latestBar ? getCandleCloseTimeMs(latestBar, strategy.timeframe) : null;
 
+  const bookMatches = Boolean(orderBook && orderBook.symbol === symbol && orderBook.midPrice > 0);
+  const livePrice =
+    (liveQuote && liveQuote.price > 0
+      ? liveQuote.price
+      : bookMatches
+        ? orderBook!.midPrice
+        : pair?.price) ?? latestBar?.close ?? 0;
+
+  // Pre-compute live metric snapshot & rule matrix so Live Rule Monitor always has
+  // up-to-date per-symbol [PASS] / [FAIL] / [SKIPPED] readouts without bypassing New-Candle-Only gating.
+  const snapshots =
+    evaluableCandles.length >= 16
+      ? computeStrategyMetricSnapshots({
+          candles: evaluableCandles,
+          symbol,
+          pair,
+          orderBook,
+          aggressorFlow,
+        })
+      : null;
+
+  const checkLong = strategy.directionMode === 'LONG_ONLY' || strategy.directionMode === 'BOTH';
+  // STRICT SPOT INVARIANT: Never evaluate or surface SHORT rules in Spot mode
+  const checkShort =
+    !isSpot && (strategy.directionMode === 'SHORT_ONLY' || strategy.directionMode === 'BOTH');
+
+  const curMetrics = snapshots?.current ?? EMPTY_NULL_SNAPSHOT;
+  const prevMetrics = snapshots?.previous ?? EMPTY_NULL_SNAPSHOT;
+
+  const longEval = checkLong
+    ? evaluateRuleGroup(strategy.longEntry, curMetrics, prevMetrics)
+    : { matched: false, matchedLabels: [], ruleChecks: [], skippedWarmup: false };
+
+  const shortEval = checkShort
+    ? evaluateRuleGroup(strategy.shortEntry, curMetrics, prevMetrics)
+    : { matched: false, matchedLabels: [], ruleChecks: [], skippedWarmup: false };
+
+  const buildRuleMatrix = (status: StrategySymbolEvalStatus): SymbolRuleEvalMatrix => ({
+    symbol,
+    timeframe: strategy.timeframe,
+    candleCloseTimeMs: latestCloseMs,
+    evaluatedAt: now,
+    referencePrice: Number.isFinite(livePrice) && livePrice > 0 ? livePrice : 0,
+    status,
+    longLogic: strategy.longEntry.logic,
+    longMet: longEval.ruleChecks.filter((r) => r.passed).length,
+    longTotal: longEval.ruleChecks.length,
+    longPassed: !longEval.skippedWarmup && longEval.matched,
+    longRules: longEval.ruleChecks,
+    shortLogic: strategy.shortEntry.logic,
+    shortMet: shortEval.ruleChecks.filter((r) => r.passed).length,
+    shortTotal: shortEval.ruleChecks.length,
+    shortPassed: !shortEval.skippedWarmup && shortEval.matched,
+    shortRules: shortEval.ruleChecks,
+  });
+
   if (evaluableCandles.length < minRequired || !latestBar || latestCloseMs === null) {
     return {
       signal: null,
       status: 'SKIPPED_WARMUP',
       reason: `SKIPPED (Insufficient warm-up data: ${evaluableCandles.length}/${minRequired} closed ${strategy.timeframe} candles)`,
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('SKIPPED_WARMUP'),
     };
   }
 
@@ -848,6 +1022,7 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
       status: 'WAITING_NEXT_CLOSE',
       reason: `Waiting for next ${strategy.timeframe} candle close...`,
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('WAITING_NEXT_CLOSE'),
     };
   }
 
@@ -862,33 +1037,19 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
       status: 'ALREADY_EVALUATED_BAR',
       reason: `Waiting for next ${strategy.timeframe} candle close...`,
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('ALREADY_EVALUATED_BAR'),
     };
   }
 
-  const snapshots = computeStrategyMetricSnapshots({
-    candles: evaluableCandles,
-    symbol,
-    pair,
-    orderBook,
-    aggressorFlow,
-  });
   if (!snapshots) {
     return {
       signal: null,
       status: 'SKIPPED_WARMUP',
       reason: 'SKIPPED (Insufficient warm-up data)',
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('SKIPPED_WARMUP'),
     };
   }
-
-  const isSpot = strategy.marketMode === 'spot';
-  const bookMatches = Boolean(orderBook && orderBook.symbol === symbol && orderBook.midPrice > 0);
-  const livePrice =
-    (liveQuote && liveQuote.price > 0
-      ? liveQuote.price
-      : bookMatches
-        ? orderBook!.midPrice
-        : pair?.price) ?? latestBar.close ?? 0;
 
   if (!Number.isFinite(livePrice) || livePrice <= 0) {
     return {
@@ -896,6 +1057,7 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
       status: 'SKIPPED_WARMUP',
       reason: 'SKIPPED (Insufficient warm-up data)',
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('SKIPPED_WARMUP'),
     };
   }
 
@@ -921,30 +1083,24 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
   let matchedRuleChecks: TradeTriggerRuleCheck[] = [];
   let sawWarmupSkip = false;
 
-  if (strategy.directionMode === 'LONG_ONLY' || strategy.directionMode === 'BOTH') {
-    const longRes = evaluateRuleGroup(strategy.longEntry, snapshots.current, snapshots.previous);
-    if (longRes.skippedWarmup) {
+  if (checkLong) {
+    if (longEval.skippedWarmup) {
       sawWarmupSkip = true;
-    } else if (longRes.matched) {
+    } else if (longEval.matched) {
       triggeredDirection = 'LONG';
-      matchedSummary = longRes.matchedLabels;
-      matchedRuleChecks = longRes.ruleChecks;
+      matchedSummary = longEval.matchedLabels;
+      matchedRuleChecks = longEval.ruleChecks;
     }
   }
 
   // STRICT SPOT INVARIANT: Never evaluate or emit SHORT entries in Spot mode
-  if (
-    !triggeredDirection &&
-    !isSpot &&
-    (strategy.directionMode === 'SHORT_ONLY' || strategy.directionMode === 'BOTH')
-  ) {
-    const shortRes = evaluateRuleGroup(strategy.shortEntry, snapshots.current, snapshots.previous);
-    if (shortRes.skippedWarmup) {
+  if (!triggeredDirection && checkShort) {
+    if (shortEval.skippedWarmup) {
       sawWarmupSkip = true;
-    } else if (shortRes.matched) {
+    } else if (shortEval.matched) {
       triggeredDirection = 'SHORT';
-      matchedSummary = shortRes.matchedLabels;
-      matchedRuleChecks = shortRes.ruleChecks;
+      matchedSummary = shortEval.matchedLabels;
+      matchedRuleChecks = shortEval.ruleChecks;
     }
   }
 
@@ -955,12 +1111,14 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
         status: 'SKIPPED_WARMUP',
         reason: 'SKIPPED (Insufficient warm-up data)',
         latestClosedCandleCloseMs: latestCloseMs,
+        ruleMatrix: buildRuleMatrix('SKIPPED_WARMUP'),
       };
     }
     return {
       signal: null,
       status: 'NO_MATCH',
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('NO_MATCH'),
     };
   }
 
@@ -971,6 +1129,7 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
       signal: null,
       status: 'COOLDOWN',
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('COOLDOWN'),
     };
   }
 
@@ -982,6 +1141,7 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
       status: 'SKIPPED_WARMUP',
       reason: 'SKIPPED (Insufficient warm-up data: ATR-14)',
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('SKIPPED_WARMUP'),
     };
   }
 
@@ -1025,6 +1185,7 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
       signal: null,
       status: 'NO_MATCH',
       latestClosedCandleCloseMs: latestCloseMs,
+      ruleMatrix: buildRuleMatrix('NO_MATCH'),
     };
   }
 
@@ -1111,6 +1272,7 @@ export function evaluateStrategyOnSymbolWithDiagnostics(params: {
     signal,
     status: 'TRIGGERED',
     latestClosedCandleCloseMs: latestCloseMs,
+    ruleMatrix: buildRuleMatrix('TRIGGERED'),
   };
 }
 
@@ -1225,7 +1387,7 @@ export function run200CandleBacktestPreview(params: {
     // 2. Evaluate strategy entry rules on historical slice up to bar i
     const activeOpen = trades.filter((t) => !isTerminalTradeStatus(t.status));
     if (activeOpen.length < settings.maxConcurrentTrades) {
-      const slice = candles.slice(Math.max(0, i - 205), i + 1);
+      const slice = candles.slice(Math.max(0, i - 259), i + 1);
       const sig = evaluateStrategyOnSymbol({
         strategy,
         symbol,
@@ -1237,6 +1399,10 @@ export function run200CandleBacktestPreview(params: {
       if (sig) {
         const curStats = computePortfolioStats(trades, settings, { [symbol]: bar.close });
         const created = createPaperTradeFromSignal(sig, settings, curStats.equityUsd);
+        const marketEntryFee =
+          strategy.execution.orderType === 'MARKET'
+            ? (created.notionalUsd * settings.takerFeeRatePct) / 100
+            : 0;
         const opened: PaperTrade =
           strategy.execution.orderType === 'MARKET'
             ? {
@@ -1247,6 +1413,8 @@ export function run200CandleBacktestPreview(params: {
                 filledQty: created.initialQty,
                 remainingQty: created.initialQty,
                 remainingPct: 100,
+                feesPaidUsd: marketEntryFee,
+                realizedPnlUsd: -marketEntryFee,
               }
             : created;
         trades = [opened, ...trades];

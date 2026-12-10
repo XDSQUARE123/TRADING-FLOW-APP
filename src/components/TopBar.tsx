@@ -1,4 +1,4 @@
-import { Bell, BellOff, BookOpen, Download, Search, Settings, User, X } from 'lucide-react';
+import { Bell, BellOff, BookOpen, Bot, Download, Search, Settings, User, X } from 'lucide-react';
 import type { ConnectionStatus, MarketMode } from '../types/market';
 import { formatPrice, stripUsdt } from '../utils/format';
 import { ThemeToggleButton } from '../hooks/useTheme';
@@ -24,6 +24,8 @@ interface TopBarProps {
   canInstallApp?: boolean;
   onInstallApp?: () => void;
   onOpenOrderBook?: () => void;
+  onOpenAiAgent?: () => void;
+  aiAgentActive?: boolean;
 }
 
 export function TopBar({
@@ -46,6 +48,8 @@ export function TopBar({
   canInstallApp,
   onInstallApp,
   onOpenOrderBook,
+  onOpenAiAgent,
+  aiAgentActive = false,
 }: TopBarProps) {
   const statusBadge =
     connectionStatus === 'live'
@@ -176,6 +180,22 @@ export function TopBar({
         <ThemeToggleButton compact />
 
         {/* Audio Alert Bell Button */}
+        {onOpenAiAgent && (
+          <button
+            type="button"
+            onClick={onOpenAiAgent}
+            data-testid="topbar-ai-agent-btn"
+            className="relative inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#15171E] px-2.5 sm:px-3 text-xs font-semibold text-slate-700 dark:text-[#D6DAE6] hover:border-[#4B7BFF]/45 hover:text-[#4B7BFF] transition-colors"
+            title="Gemini AI Quant Agent"
+          >
+            <Bot className="h-4 w-4 text-[#4B7BFF]" />
+            <span className="hidden md:inline">AI Agent</span>
+            {aiAgentActive && (
+              <span className="h-2 w-2 rounded-full bg-emerald-500" aria-label="AI Agent Active" />
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleSound}
